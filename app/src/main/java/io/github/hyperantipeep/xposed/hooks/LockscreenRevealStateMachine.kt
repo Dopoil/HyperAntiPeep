@@ -1,0 +1,270 @@
+package io.github.hyperantipeep.xposed.hooks
+
+import io.github.hyperantipeep.config.ConfigSnapshot
+import io.github.hyperantipeep.config.LockscreenRevealMode
+import io.github.hyperantipeep.xposed.engine.AntiPeepProtocol
+
+/**
+ * Pure JVM state machine governing lockscreen face-reveal notification privacy without
+ * unlocking the device.
+ *
+ * Guarantees:
+ * - Zero camera activation when no eligible redacted lockscreen notifications exist.
+ * - Automatic yield when HyperOS native lockscreen face unlock (`face_unlcok_apply_for_lock`)
+ *   is enabled to avoid competing for `miui.face.FaceService`.
+ * - Strict 5s initial auto-stop watchdog when waking on a desk with no owner face present.
+ * - Instant zero-animation re-redaction on screen-off so the next wake never flashes plaintext.
+ * - Full support for both [LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF] and
+ *   [LockscreenRevealMode.CONTINUOUS_GUARD].
+ */
+internal class LockscreenRevealStateMachine {
+
+    enum class State {
+        IDLE,
+        CHECKING,
+        REVEALED_ONCE,
+        REVEALED_GUARDING,
+        HIDDEN_GUARDING,
+        TIMED_OUT,
+    }
+
+    data class Environment(
+        val keyguardShowing: Boolean,
+        val keyguardOccluded: Boolean,
+        val interactive: Boolean,
+        val dozing: Boolean,
+        val hasEligibleRedactedNotifs: Boolean,
+        val nativeFaceUnlockActive: Boolean,
+        val config: ConfigSnapshot,
+    )
+
+    data class Transition(
+        val previousState: State,
+        val newState: State,
+        val isRevealed: Boolean,
+        val revealChanged: Boolean,
+        val instantHide: Boolean = false,
+        val startSession: Boolean = false,
+        val stopSession: Boolean = false,
+        val armTimeoutWatchdog: Boolean = false,
+        val cancelTimeoutWatchdog: Boolean = false,
+    )
+
+    @Volatile
+    var state: State = State.IDLE
+        private set
+
+    val isRevealed: Boolean
+        get() = state == State.REVEALED_ONCE || state == State.REVEALED_GUARDING
+
+    private var sessionActive: Boolean = false
+
+    fun onEnvironmentChanged(env: Environment): Transition {
+        val prev = state
+        val wasRevealed = isRevealed
+
+        val featureActive = env.config.masterEnabled && env.config.lockscreenRevealEnabled
+        val onVisibleLockscreen = env.keyguardShowing && !env.keyguardOccluded && env.interactive && !env.dozing
+
+        if (!featureActive || !onVisibleLockscreen || env.nativeFaceUnlockActive) {
+            val shouldStop = sessionActive
+            sessionActive = false
+            state = State.IDLE
+            val instantHide = wasRevealed && (!env.interactive || env.dozing)
+            return Transition(
+                previousState = prev,
+                newState = state,
+                isRevealed = false,
+                revealChanged = wasRevealed,
+                instantHide = instantHide,
+                stopSession = shouldStop,
+                cancelTimeoutWatchdog = prev == State.CHECKING,
+            )
+        }
+
+        // Still on lit, un-occluded lockscreen with feature enabled and no native face unlock conflict
+        if (!env.hasEligibleRedactedNotifs) {
+            // If notifications were all dismissed/cleared while checking or guarding, stop camera cleanly
+            if (state == State.CHECKING || state == State.HIDDEN_GUARDING || state == State.REVEALED_GUARDING) {
+                val shouldStop = sessionActive
+                sessionActive = false
+                state = State.IDLE
+                return Transition(
+                    previousState = prev,
+                    newState = state,
+                    isRevealed = false,
+                    revealChanged = wasRevealed,
+                    stopSession = shouldStop,
+                    cancelTimeoutWatchdog = prev == State.CHECKING,
+                )
+            }
+            return noOpTransition()
+        }
+
+        // Handle live mode switch while already revealed
+        if (state == State.REVEALED_ONCE && env.config.lockscreenRevealMode == LockscreenRevealMode.CONTINUOUS_GUARD) {
+            state = State.REVEALED_GUARDING
+            val needStart = !sessionActive
+            sessionActive = true
+            return Transition(
+                previousState = prev,
+                newState = state,
+                isRevealed = true,
+                revealChanged = false,
+                startSession = needStart,
+            )
+        }
+        if (state == State.REVEALED_GUARDING && env.config.lockscreenRevealMode == LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF) {
+            state = State.REVEALED_ONCE
+            val shouldStop = sessionActive
+            sessionActive = false
+            return Transition(
+                previousState = prev,
+                newState = state,
+                isRevealed = true,
+                revealChanged = false,
+                stopSession = shouldStop,
+            )
+        }
+
+        // Start verification if idle and there are eligible redacted lockscreen notifications
+        if (state == State.IDLE) {
+            state = State.CHECKING
+            val needStart = !sessionActive
+            sessionActive = true
+            return Transition(
+                previousState = prev,
+                newState = state,
+                isRevealed = false,
+                revealChanged = false,
+                startSession = needStart,
+                armTimeoutWatchdog = true,
+            )
+        }
+
+        return noOpTransition()
+    }
+
+    fun onVerdict(verdict: Int, config: ConfigSnapshot): Transition {
+        val prev = state
+        val wasRevealed = isRevealed
+        val ownerAlone = verdict == AntiPeepProtocol.VERDICT_OWNER_ALONE
+
+        return when (state) {
+            State.CHECKING -> {
+                if (!ownerAlone) {
+                    noOpTransition()
+                } else if (config.lockscreenRevealMode == LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF) {
+                    state = State.REVEALED_ONCE
+                    val shouldStop = sessionActive
+                    sessionActive = false
+                    Transition(
+                        previousState = prev,
+                        newState = state,
+                        isRevealed = true,
+                        revealChanged = !wasRevealed,
+                        stopSession = shouldStop,
+                        cancelTimeoutWatchdog = true,
+                    )
+                } else {
+                    state = State.REVEALED_GUARDING
+                    Transition(
+                        previousState = prev,
+                        newState = state,
+                        isRevealed = true,
+                        revealChanged = !wasRevealed,
+                        cancelTimeoutWatchdog = true,
+                    )
+                }
+            }
+            State.REVEALED_GUARDING -> {
+                if (ownerAlone) {
+                    noOpTransition()
+                } else {
+                    state = State.HIDDEN_GUARDING
+                    Transition(
+                        previousState = prev,
+                        newState = state,
+                        isRevealed = false,
+                        revealChanged = true,
+                    )
+                }
+            }
+            State.HIDDEN_GUARDING -> {
+                if (!ownerAlone) {
+                    noOpTransition()
+                } else {
+                    state = State.REVEALED_GUARDING
+                    Transition(
+                        previousState = prev,
+                        newState = state,
+                        isRevealed = true,
+                        revealChanged = true,
+                    )
+                }
+            }
+            State.IDLE, State.REVEALED_ONCE, State.TIMED_OUT -> noOpTransition()
+        }
+    }
+
+    fun onAuthTimeout(): Transition {
+        val prev = state
+        if (prev != State.CHECKING) return noOpTransition()
+        val shouldStop = sessionActive
+        sessionActive = false
+        state = State.TIMED_OUT
+        return Transition(
+            previousState = prev,
+            newState = state,
+            isRevealed = false,
+            revealChanged = false,
+            stopSession = shouldStop,
+            cancelTimeoutWatchdog = true,
+        )
+    }
+
+    fun onEngineError(errorCode: Int): Transition {
+        val prev = state
+        val wasRevealed = isRevealed
+        sessionActive = false
+        state = if (errorCode == AntiPeepProtocol.ERROR_CANCELED) {
+            State.IDLE
+        } else {
+            State.TIMED_OUT
+        }
+        return Transition(
+            previousState = prev,
+            newState = state,
+            isRevealed = false,
+            revealChanged = wasRevealed,
+            stopSession = false,
+            cancelTimeoutWatchdog = prev == State.CHECKING,
+        )
+    }
+
+    fun onScreenOff(): Transition {
+        val prev = state
+        val wasRevealed = isRevealed
+        val shouldStop = sessionActive
+        sessionActive = false
+        state = State.IDLE
+        return Transition(
+            previousState = prev,
+            newState = state,
+            isRevealed = false,
+            revealChanged = wasRevealed,
+            instantHide = wasRevealed,
+            stopSession = shouldStop,
+            cancelTimeoutWatchdog = prev == State.CHECKING,
+        )
+    }
+
+    private fun noOpTransition(): Transition {
+        return Transition(
+            previousState = state,
+            newState = state,
+            isRevealed = isRevealed,
+            revealChanged = false,
+        )
+    }
+}

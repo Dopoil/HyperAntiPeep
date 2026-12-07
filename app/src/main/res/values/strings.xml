@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">澎湃防偷窥 Pro</string>
+    <string name="xposed_description">面向小米澎湃 OS 的防偷窥隐私保护 LSPosed 模块：2D 人脸与端侧 YuNet 多人脸双检、悬浮通知防偷窥、锁屏人脸展开通知、悬浮来电防偷窥与分应用过滤。</string>
+</resources>
