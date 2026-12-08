@@ -237,7 +237,9 @@ class AntiPeepEngineTest {
         engine.startSession(token, cb, userId = 0, opPackageName = TargetScope.SYSTEM_UI.packageName)
         scheduler.drainNow()
 
-        // HyperOS MiuiFaceService delivers MG_UNLOCK_FACE_MULTI (27) mid-auth
+        // HyperOS MiuiFaceService delivers MG_UNLOCK_FACE_MULTI (27) mid-auth (both
+        // onAuthenticationHelp(27) and onAuthenticationAcquired(27) may fire on the same attempt)
+        backend.latest.listener.onMultiFaceHint()
         backend.latest.listener.onMultiFaceHint()
         scheduler.drainNow()
         assertEquals(1, cb.verdicts.size)

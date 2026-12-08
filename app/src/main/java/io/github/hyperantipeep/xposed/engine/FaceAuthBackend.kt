@@ -7,6 +7,7 @@ import android.os.Binder
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.PowerManager
+import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
 
 interface CancelHandle {
@@ -112,14 +113,8 @@ class MiuiFaceAuthBackend(
     private fun instantiateMiuiFaceManagerDirectly(): BaseMiuiFaceManager? {
         return runCatching {
             val clazz = Class.forName("android.hardware.face.MiuiFaceManager")
-            val ifaceClass = runCatching { Class.forName("android.hardware.face.IFaceService") }.getOrNull()
-            val ctor = if (ifaceClass != null) {
-                clazz.getDeclaredConstructor(Context::class.java, ifaceClass)
-            } else {
-                clazz.declaredConstructors.firstOrNull { it.parameterCount == 2 }
-            } ?: return@runCatching null
-            ctor.isAccessible = true
-            ctor.newInstance(context, null) as? BaseMiuiFaceManager
+            val stdFaceMgr = runCatching { context.getSystemService(STD_FACE_SERVICE) as? FaceManager }.getOrNull()
+            createDedicatedMiuiFaceManager(clazz, context, stdFaceMgr) as? BaseMiuiFaceManager
         }.getOrNull()
     }
 
@@ -148,7 +143,9 @@ class MiuiFaceAuthBackend(
                 try {
                     mgr.manager.hasEnrolledTemplates(userId)
                 } catch (_: NoSuchMethodError) {
-                    runCatching { !mgr.manager.getEnrolledFaces(userId).isNullOrEmpty() }.getOrDefault(false)
+                    runCatching { mgr.manager.hasEnrolledTemplates() }.getOrElse {
+                        runCatching { !mgr.manager.getEnrolledFaces(userId).isNullOrEmpty() }.getOrDefault(false)
+                    }
                 } catch (tr: Throwable) {
                     ModuleLog.w("FaceManager.hasEnrolledTemplates($userId) failed", tr)
                     false
@@ -198,25 +195,7 @@ class MiuiFaceAuthBackend(
                 return@withSystemIdentity AlreadyCanceledHandle
             }
 
-            val callback = object : FaceManager.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: FaceManager.AuthenticationResult?) {
-                    listener.onSucceeded()
-                }
-
-                override fun onAuthenticationFailed() {
-                    listener.onFailed()
-                }
-
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                    listener.onError(errorCode, errString)
-                }
-
-                override fun onAuthenticationAcquired(acquireInfo: Int) {
-                    if (acquireInfo == AntiPeepProtocol.MIUI_FACE_ACQUIRED_MULTI_FACE) {
-                        listener.onMultiFaceHint()
-                    }
-                }
-            }
+            val callback = createAuthenticationCallback(listener)
 
             try {
                 when (mgr) {
@@ -328,5 +307,97 @@ class MiuiFaceAuthBackend(
     companion object {
         private const val MIUI_FACE_SERVICE = "miui_face"
         private const val STD_FACE_SERVICE = "face"
+
+        internal fun createDedicatedMiuiFaceManager(
+            clazz: Class<*>,
+            context: Context,
+            stdFaceManager: FaceManager?,
+        ): Any? {
+            // 1. HyperOS 4 signature: MiuiFaceManager(Context, FaceManager)
+            //    Passing the real FaceManager ensures TEE devices (support_tee_face_unlock=true,
+            //    e.g., Xiaomi 15) delegate cleanly instead of hitting error 2100, while non-TEE
+            //    devices still receive an isolated mToken / mAuthenticationCallback instance.
+            val os4Ctor = runCatching {
+                clazz.getDeclaredConstructor(Context::class.java, FaceManager::class.java)
+            }.getOrNull()
+            if (os4Ctor != null) {
+                os4Ctor.isAccessible = true
+                val instance = runCatching { os4Ctor.newInstance(context, stdFaceManager) }.getOrNull()
+                if (instance != null) {
+                    val isSupportTee = (HookRegistry.getFieldValue(instance, "isSupportTee") as? Boolean) ?: false
+                    if (isSupportTee && stdFaceManager == null) {
+                        ModuleLog.w(
+                            "MiuiFaceManager requires TEE FaceManager but standard face service is null; " +
+                                "falling back to system service lookup"
+                        )
+                        return null
+                    }
+                    return instance
+                }
+            }
+
+            // 2. HyperOS 3 signature: MiuiFaceManager(Context, IFaceService)
+            val ifaceClass = runCatching {
+                Class.forName("android.hardware.face.IFaceService", false, clazz.classLoader)
+            }.getOrNull()
+            if (ifaceClass != null) {
+                val os3Ctor = runCatching {
+                    clazz.getDeclaredConstructor(Context::class.java, ifaceClass)
+                }.getOrNull()
+                if (os3Ctor != null) {
+                    os3Ctor.isAccessible = true
+                    runCatching { os3Ctor.newInstance(context, null) }.getOrNull()?.let { return it }
+                }
+            }
+
+            // 3. Generic 2-arg fallback for future Android / HyperOS constructor changes
+            val fallbackCtor = clazz.declaredConstructors.firstOrNull { ctor ->
+                val params = ctor.parameterTypes
+                params.size == 2 && params[0].isAssignableFrom(Context::class.java)
+            } ?: return null
+            fallbackCtor.isAccessible = true
+            val p1 = fallbackCtor.parameterTypes[1]
+            val secondArg: Any? = if (p1 != Any::class.java && p1.isAssignableFrom(FaceManager::class.java)) {
+                stdFaceManager
+            } else {
+                null
+            }
+            val instance = runCatching { fallbackCtor.newInstance(context, secondArg) }.getOrNull() ?: return null
+            val isSupportTee = (HookRegistry.getFieldValue(instance, "isSupportTee") as? Boolean) ?: false
+            if (isSupportTee && secondArg == null) {
+                return null
+            }
+            return instance
+        }
+
+        internal fun createAuthenticationCallback(
+            listener: FaceAuthListener,
+        ): FaceManager.AuthenticationCallback {
+            return object : FaceManager.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: FaceManager.AuthenticationResult?) {
+                    listener.onSucceeded()
+                }
+
+                override fun onAuthenticationFailed() {
+                    listener.onFailed()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                    listener.onError(errorCode, errString)
+                }
+
+                override fun onAuthenticationHelp(helpCode: Int, helpString: CharSequence?) {
+                    if (helpCode == AntiPeepProtocol.MIUI_FACE_ACQUIRED_MULTI_FACE) {
+                        listener.onMultiFaceHint()
+                    }
+                }
+
+                override fun onAuthenticationAcquired(acquireInfo: Int) {
+                    if (acquireInfo == AntiPeepProtocol.MIUI_FACE_ACQUIRED_MULTI_FACE) {
+                        listener.onMultiFaceHint()
+                    }
+                }
+            }
+        }
     }
 }

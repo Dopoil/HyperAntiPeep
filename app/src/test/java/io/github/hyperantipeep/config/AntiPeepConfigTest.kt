@@ -19,6 +19,7 @@ class AntiPeepConfigTest {
             headsCallEnabled = true,
             lockscreenRevealEnabled = true,
             lockscreenRevealMode = LockscreenRevealMode.CONTINUOUS_GUARD,
+            lockscreenRevealOtp = true,
             recheckIntervalMs = 1500,
             backoffMaxMs = 900, // deliberately smaller than recheck -> must clamp to >= 1500
             hideGraceMs = 2400,
@@ -39,6 +40,7 @@ class AntiPeepConfigTest {
         assertEquals(true, restored.headsCallEnabled)
         assertEquals(true, restored.lockscreenRevealEnabled)
         assertEquals(LockscreenRevealMode.CONTINUOUS_GUARD, restored.lockscreenRevealMode)
+        assertEquals(true, restored.lockscreenRevealOtp)
         assertEquals(1500, restored.recheckIntervalMs)
         assertEquals(1500, restored.backoffMaxMs)
         assertEquals(2400, restored.hideGraceMs)

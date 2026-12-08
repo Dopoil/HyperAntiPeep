@@ -153,4 +153,53 @@ class LockscreenRevealStateMachineTest {
         assertTrue(switched.startSession)
         assertTrue(switched.isRevealed)
     }
+
+    @Test
+    fun redactionTypeEligibilityRespectsAndroid17OtpToggle() {
+        val otpProtected = ConfigSnapshot(
+            masterEnabled = true,
+            lockscreenRevealEnabled = true,
+            lockscreenRevealOtp = false,
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.isRedactionTypeEligible(
+                LockscreenRevealStateMachine.REDACTION_TYPE_NONE,
+                otpProtected,
+            )
+        )
+        assertTrue(
+            LockscreenRevealStateMachine.isRedactionTypeEligible(
+                LockscreenRevealStateMachine.REDACTION_TYPE_PUBLIC,
+                otpProtected,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.isRedactionTypeEligible(
+                LockscreenRevealStateMachine.REDACTION_TYPE_OTP,
+                otpProtected,
+            )
+        )
+
+        val otpRevealAllowed = otpProtected.copy(lockscreenRevealOtp = true)
+        assertTrue(
+            LockscreenRevealStateMachine.isRedactionTypeEligible(
+                LockscreenRevealStateMachine.REDACTION_TYPE_OTP,
+                otpRevealAllowed,
+            )
+        )
+
+        val featureDisabled = otpRevealAllowed.copy(lockscreenRevealEnabled = false)
+        assertFalse(
+            LockscreenRevealStateMachine.isRedactionTypeEligible(
+                LockscreenRevealStateMachine.REDACTION_TYPE_PUBLIC,
+                featureDisabled,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.isRedactionTypeEligible(
+                LockscreenRevealStateMachine.REDACTION_TYPE_OTP,
+                featureDisabled,
+            )
+        )
+    }
 }

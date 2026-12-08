@@ -118,6 +118,18 @@ internal object NotificationRevealAnimator {
     private var notifyHeightChangedMethod: Method? = null
 
     @Volatile
+    private var notifyHeightChanged2Method: Method? = null
+
+    @Volatile
+    private var getInjectorMethod: Method? = null
+
+    @Volatile
+    private var getInjectorProbedClass: Class<*>? = null
+
+    @Volatile
+    private var setStateFlowValueMethod: Method? = null
+
+    @Volatile
     private var dependencyClass: Class<*>? = null
 
     @Volatile
@@ -129,43 +141,67 @@ internal object NotificationRevealAnimator {
     @Volatile
     private var showSensitiveByAppLockMethod: Method? = null
 
+    @Volatile
+    private var cachedSensitiveController: Any? = null
+
+    /**
+     * Caches `NotificationSensitiveController` from `SensitiveContentCoordinatorInjectorImpl`
+     * (HyperOS 4) when available, serving as a zero-overhead path for [isRealAppLockHidden]
+     * alongside `Dependency.sDependency`.
+     */
+    fun captureSensitiveControllerFromCoordinator(coordinator: Any?) {
+        if (coordinator == null || cachedSensitiveController != null) return
+        val injector = NotificationCompatExtractor.extractCoordinatorInjector(coordinator) ?: return
+        val ctrl = HookRegistry.getFieldValue(injector, "notificationSensitiveController")
+            ?: HookRegistry.getFieldValueByPredicate(injector) { field ->
+                !java.lang.reflect.Modifier.isStatic(field.modifiers) &&
+                    field.type.name.contains("NotificationSensitiveController")
+            }
+        if (ctrl != null) {
+            cachedSensitiveController = ctrl
+        }
+    }
+
     /**
      * Queries HyperOS's authoritative AppLock check (`NotificationSensitiveController.showSensitiveByAppLock`)
-     * directly instead of reading `entry.hideSensitiveByAppLock`, because HyperOS 3's
-     * `SensitiveContentCoordinatorImpl.onBeforeSort` overwrites `entry.hideSensitiveByAppLock`
-     * with `showSensitiveByAppLock(entry) || hideSensitiveByAON`.
+     * directly instead of reading `entry.hideSensitiveByAppLock`, because HyperOS's
+     * `SensitiveContentCoordinatorImpl` overwrites `hideSensitiveByAppLock` with
+     * `showSensitiveByAppLock(entry) || hideSensitiveByAON`.
      */
     fun isRealAppLockHidden(entry: Any?): Boolean {
         if (entry == null) return false
         val fromController = runCatching {
-            val loader = entry.javaClass.classLoader
-            val depCls = dependencyClass
-                ?: HookRegistry.findClass("com.android.systemui.Dependency", loader)?.also { dependencyClass = it }
-                ?: return@runCatching null
-            val ctrlCls = sensitiveControllerClass
-                ?: HookRegistry.findClass(
-                    "com.android.systemui.statusbar.notification.policy.NotificationSensitiveController",
-                    loader,
-                )?.also { sensitiveControllerClass = it }
-                ?: return@runCatching null
-            val sDep = HookRegistry.findField(depCls, "sDependency")?.get(null) ?: return@runCatching null
-            val getDep = getDependencyInnerMethod
-                ?: HookRegistry.findMethod(depCls, "getDependencyInner", Any::class.java)
-                    ?.also { getDependencyInnerMethod = it }
-                ?: return@runCatching null
-            val controller = getDep.invoke(sDep, ctrlCls) ?: return@runCatching null
+            val controller = cachedSensitiveController ?: run {
+                val loader = entry.javaClass.classLoader
+                val depCls = dependencyClass
+                    ?: HookRegistry.findClass("com.android.systemui.Dependency", loader)?.also { dependencyClass = it }
+                    ?: return@runCatching null
+                val ctrlCls = sensitiveControllerClass
+                    ?: HookRegistry.findClass(
+                        "com.android.systemui.statusbar.notification.policy.NotificationSensitiveController",
+                        loader,
+                    )?.also { sensitiveControllerClass = it }
+                    ?: return@runCatching null
+                val sDep = HookRegistry.findField(depCls, "sDependency")?.get(null) ?: return@runCatching null
+                val getDep = getDependencyInnerMethod
+                    ?: HookRegistry.findMethod(depCls, "getDependencyInner", Any::class.java)
+                        ?.also { getDependencyInnerMethod = it }
+                    ?: return@runCatching null
+                getDep.invoke(sDep, ctrlCls)?.also { cachedSensitiveController = it }
+            } ?: return@runCatching null
             val showMethod = showSensitiveByAppLockMethod
-                ?: HookRegistry.findMethodByArity(ctrlCls, "showSensitiveByAppLock", 1)
+                ?: HookRegistry.findMethodByArity(controller.javaClass, "showSensitiveByAppLock", 1)
                     ?.also { showSensitiveByAppLockMethod = it }
                 ?: return@runCatching null
             showMethod.invoke(controller, entry) as? Boolean
         }.getOrNull()
         if (fromController != null) return fromController
 
-        // Fallback if Dependency.sDependency is removed in a future Android / HyperOS build:
-        // only treat hideSensitiveByAppLock as genuine AppLock when hideSensitiveByAON is NOT set.
-        val appLockField = (HookRegistry.getFieldValue(entry, "hideSensitiveByAppLock") as? Boolean) ?: false
-        val aonField = (HookRegistry.getFieldValue(entry, "hideSensitiveByAON") as? Boolean) ?: false
+        // Fallback if Dependency.sDependency / injector controller is unavailable:
+        // read from entry (OS3) or entry.mSbn (OS4), treating hideSensitiveByAppLock as genuine
+        // AppLock only when hideSensitiveByAON is NOT set.
+        val appLockField = NotificationCompatExtractor.getSensitiveFlag(entry, "hideSensitiveByAppLock") ?: false
+        val aonField = NotificationCompatExtractor.getSensitiveFlag(entry, "hideSensitiveByAON") ?: false
         return appLockField && !aonField
     }
 
@@ -241,6 +277,9 @@ internal object NotificationRevealAnimator {
             ModuleLog.w("[SystemUI] NotificationRevealAnimator logical state update failed", tr)
             return
         }
+
+        // HyperOS 4 Compose / ViewModel alignment: sync row.getInjector().viewModel._shouldShowPublic
+        syncRowViewModelShouldShowPublic(row, shouldHide)
 
         if (isHeadsUp && canCustomAnimate && hasHeightDelta) {
             runCatching { setActualHeightMethod?.invoke(row, startHeight, false) }
@@ -400,7 +439,7 @@ internal object NotificationRevealAnimator {
                                 setActualHeightAnimatingMethod?.invoke(row, false)
                                 if (!canceled) {
                                     setActualHeightMethod?.invoke(row, targetHeight, false)
-                                    notifyHeightChangedMethod?.invoke(row, false)
+                                    invokeNotifyHeightChanged(row, needsAnimation = false)
                                 }
                             }
                         }
@@ -488,8 +527,72 @@ internal object NotificationRevealAnimator {
                 boolType,
             )
         }
-        if (notifyHeightChangedMethod == null) {
+        if (notifyHeightChangedMethod == null && notifyHeightChanged2Method == null) {
             notifyHeightChangedMethod = HookRegistry.findMethod(rowClass, "notifyHeightChanged", boolType)
+            notifyHeightChanged2Method = HookRegistry.findMethod(
+                rowClass,
+                "notifyHeightChanged",
+                String::class.java,
+                boolType,
+            )
         }
     }
+
+    /**
+     * Dispatches `ExpandableView.notifyHeightChanged` across both HyperOS 3 (`(boolean)`)
+     * and HyperOS 4 (`(String, boolean)`) method signatures.
+     */
+    internal fun invokeNotifyHeightChanged(row: Any, needsAnimation: Boolean): Boolean {
+        val boolType = Boolean::class.javaPrimitiveType!!
+        val oneArg = notifyHeightChangedMethod?.takeIf { it.declaringClass.isInstance(row) }
+            ?: HookRegistry.findMethod(row.javaClass, "notifyHeightChanged", boolType)
+                ?.also { notifyHeightChangedMethod = it }
+        if (oneArg != null) {
+            return runCatching {
+                oneArg.invoke(row, needsAnimation)
+                true
+            }.getOrDefault(false)
+        }
+        val twoArg = notifyHeightChanged2Method?.takeIf { it.declaringClass.isInstance(row) }
+            ?: HookRegistry.findMethod(row.javaClass, "notifyHeightChanged", String::class.java, boolType)
+                ?.also { notifyHeightChanged2Method = it }
+        if (twoArg != null) {
+            return runCatching {
+                twoArg.invoke(row, NOTIFY_HEIGHT_REASON, needsAnimation)
+                true
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    /**
+     * Keeps HyperOS 4's `NotificationRowViewModel._shouldShowPublic` reactive flow synchronized
+     * with the row's logical visibility state. Safe no-op on HyperOS 3 where no ViewModel exists.
+     */
+    internal fun syncRowViewModelShouldShowPublic(row: Any, shouldHide: Boolean): Boolean {
+        return runCatching {
+            val rowClass = row.javaClass
+            val getInjector = if (getInjectorProbedClass === rowClass) {
+                getInjectorMethod
+            } else {
+                HookRegistry.findMethod(rowClass, "getInjector").also {
+                    getInjectorMethod = it
+                    getInjectorProbedClass = rowClass
+                }
+            } ?: return@runCatching false
+            val injector = getInjector.invoke(row) ?: return@runCatching false
+            val viewModel = HookRegistry.getFieldValue(injector, "viewModel") ?: return@runCatching false
+            val flow = HookRegistry.getFieldValue(viewModel, "_shouldShowPublic") ?: return@runCatching false
+            val setValue = setStateFlowValueMethod?.takeIf { it.declaringClass.isInstance(flow) }
+                ?: HookRegistry.findMethod(flow.javaClass, "setValue", Any::class.java)
+                    ?.also { setStateFlowValueMethod = it }
+                ?: HookRegistry.findMethodByArity(flow.javaClass, "setValue", 1)
+                    ?.also { setStateFlowValueMethod = it }
+                ?: return@runCatching false
+            setValue.invoke(flow, java.lang.Boolean.valueOf(shouldHide))
+            true
+        }.getOrDefault(false)
+    }
+
+    private const val NOTIFY_HEIGHT_REASON = "HyperAntiPeep.RevealAnim"
 }

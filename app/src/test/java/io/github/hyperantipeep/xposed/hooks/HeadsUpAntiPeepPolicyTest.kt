@@ -151,10 +151,16 @@ class HeadsUpAntiPeepPolicyTest {
 
         val hidePayload = HeadsUpAntiPeepPolicy.buildSyntheticAonResult(shouldHide = true)
         assertEquals(HeadsUpAntiPeepPolicy.AON_RESULT_ARRAY_LEN, hidePayload.size)
-        assertTrue(hidePayload[HeadsUpAntiPeepPolicy.AON_RESULT_FACE_COUNT_INDEX] > 1)
+        val hideVal = hidePayload[HeadsUpAntiPeepPolicy.AON_RESULT_FACE_COUNT_INDEX]
+        // HyperOS 3/4 algoType == 1 (multi-face): shouldHide = val > 1
+        assertTrue(hideVal > 1)
+        // HyperOS 4 algoType == 3 (owner-face, e.g. Xiaomi 15): shouldHide = val != 1
+        assertTrue(hideVal != 1)
 
         val revealPayload = HeadsUpAntiPeepPolicy.buildSyntheticAonResult(shouldHide = false)
         assertEquals(HeadsUpAntiPeepPolicy.AON_RESULT_ARRAY_LEN, revealPayload.size)
-        assertEquals(1, revealPayload[HeadsUpAntiPeepPolicy.AON_RESULT_FACE_COUNT_INDEX])
+        val revealVal = revealPayload[HeadsUpAntiPeepPolicy.AON_RESULT_FACE_COUNT_INDEX]
+        assertFalse(revealVal > 1)
+        assertEquals(1, revealVal)
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Password
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Card
@@ -189,6 +190,19 @@ fun OverviewTab(
                             enabled = masterOn,
                             onSelected = { mode ->
                                 onUpdateConfig { it.copy(lockscreenRevealMode = mode) }
+                            },
+                        )
+
+                        CardDivider()
+
+                        SwitchPreferenceRow(
+                            icon = Icons.Rounded.Password,
+                            title = "同步展开验证码通知",
+                            subtitle = "关闭时在锁屏保持系统敏感验证码保护（Android 16/17 澎湃 OS 4+ 生效）；开启后仅验证机主独处时同步展开",
+                            checked = config.lockscreenRevealOtp,
+                            enabled = masterOn,
+                            onCheckedChange = { checked ->
+                                onUpdateConfig { it.copy(lockscreenRevealOtp = checked) }
                             },
                         )
 

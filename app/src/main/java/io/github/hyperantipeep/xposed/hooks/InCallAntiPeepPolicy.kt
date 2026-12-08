@@ -34,6 +34,15 @@ internal class InCallAntiPeepStateMachine {
                 "Caller info hidden"
             }
         }
+
+        /**
+         * Returns an empty list while [shouldHide] is true so HyperOS 4's
+         * `FocusNotificationIncomingAiAssistView.setAiReplyDecisions` collapses its quick-reply
+         * bar (`View.GONE`) without leaking caller category; returns [decisions] unchanged once revealed.
+         */
+        fun <T> filterAiReplyDecisions(decisions: List<T>?, shouldHide: Boolean): List<T>? {
+            return if (shouldHide) emptyList() else decisions
+        }
     }
 
     data class Action(

@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
+import io.github.hyperantipeep.config.ConfigSnapshot
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
 import io.github.hyperantipeep.xposed.RemoteConfigClient
@@ -18,6 +19,7 @@ import io.github.hyperantipeep.xposed.engine.AntiPeepBinderClient
 import io.github.hyperantipeep.xposed.engine.AntiPeepProtocol
 import java.lang.ref.WeakReference
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -36,7 +38,7 @@ object LockscreenRevealController {
     private const val OP_PACKAGE = "com.android.systemui"
     private const val SETTING_FACE_UNLOCK_LOCKSCREEN_TYPO = "face_unlcok_apply_for_lock"
     private const val SETTING_FACE_UNLOCK_LOCKSCREEN_STD = "face_unlock_apply_for_lock"
-    private const val REDACTION_TYPE_NONE = 0
+    private const val REDACTION_TYPE_NONE = LockscreenRevealStateMachine.REDACTION_TYPE_NONE
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val stateMachine = LockscreenRevealStateMachine()
@@ -44,6 +46,10 @@ object LockscreenRevealController {
     private val screenReceiverRegistered = AtomicBoolean(false)
     private val configListenerRegistered = AtomicBoolean(false)
     private val pendingEnvEvalScheduled = AtomicBoolean(false)
+    private val trackedProtectedKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    @Volatile
+    private var lastOtpRevealSetting: Boolean = false
 
     @Volatile
     private var contextRef: Context? = null
@@ -114,8 +120,16 @@ object LockscreenRevealController {
 
     fun ensureInitialized() {
         if (configListenerRegistered.compareAndSet(false, true)) {
-            RemoteConfigClient.addListener { _ ->
-                mainHandler.post { evaluateEnvironmentLocked("config_changed") }
+            lastOtpRevealSetting = RemoteConfigClient.current.lockscreenRevealOtp
+            RemoteConfigClient.addListener { updated ->
+                mainHandler.post {
+                    val otpChanged = updated.lockscreenRevealOtp != lastOtpRevealSetting
+                    lastOtpRevealSetting = updated.lockscreenRevealOtp
+                    evaluateEnvironmentLocked("config_changed")
+                    if (otpChanged && stateMachine.isRevealed) {
+                        requestSensitivePipelineInvalidation("HyperAntiPeepOtpToggle")
+                    }
+                }
             }
         }
     }
@@ -139,10 +153,8 @@ object LockscreenRevealController {
     fun captureSensitiveCoordinator(coordinator: Any?) {
         if (coordinator == null) return
         sensitiveCoordinatorRef = coordinator
-        captureContext(
-            HookRegistry.getFieldValue(coordinator, "context") as? Context
-                ?: HookRegistry.getFieldValue(coordinator, "mContext") as? Context,
-        )
+        captureContext(NotificationCompatExtractor.extractCoordinatorContext(coordinator))
+        NotificationRevealAnimator.captureSensitiveControllerFromCoordinator(coordinator)
         if (invalidateListMethod == null) {
             invalidateListMethod = HookRegistry.findMethod(
                 coordinator.javaClass,
@@ -213,7 +225,20 @@ object LockscreenRevealController {
         passBuffer = null
         eligibleEntries.clear()
         eligibleEntries.putAll(collected)
+        trackedProtectedKeys.clear()
+        trackedProtectedKeys.addAll(collected.keys)
         evaluateEnvironmentLocked("render_pass(eligible=${eligibleEntries.size})")
+    }
+
+    /**
+     * Thread-safe check used by `NotificationRowBinderImpl.inflateContentViews` safeguard to keep
+     * `FLAG_CONTENT_VIEW_PUBLIC` required for lockscreen-protected entries even if an unknown
+     * Android / HyperOS caller invokes inflation with `redactionType == 0`.
+     */
+    fun isTrackedProtectedEntry(entry: Any?): Boolean {
+        if (entry == null) return false
+        val key = NotificationCompatExtractor.extractKey(entry) ?: return false
+        return key in trackedProtectedKeys
     }
 
     /**
@@ -225,25 +250,30 @@ object LockscreenRevealController {
      */
     fun filterNeedsRedaction(entry: Any?, nativeNeedsRedaction: Boolean): Boolean {
         if (!nativeNeedsRedaction || entry == null) return nativeNeedsRedaction
-        return if (shouldRevealRedactedEntry(entry)) false else true
+        val cfg = RemoteConfigClient.currentFresh()
+        return if (shouldRevealRedactedEntry(entry, cfg)) false else true
     }
 
     /**
      * Android 16 / 17 `NotificationLockscreenUserManagerImpl.getRedactionType(EntryAdapter)` adapter.
-     * Preserves non-zero redaction type during inflation and returns `REDACTION_TYPE_NONE (0)`
-     * once the owner is verified alone on the lockscreen.
+     * Preserves non-zero redaction type during inflation, respects the user's OTP toggle for
+     * `REDACTION_TYPE_OTP (2)`, and returns `REDACTION_TYPE_NONE (0)` once the owner is verified
+     * alone on the lockscreen.
      */
     fun filterRedactionType(entry: Any?, nativeRedactionType: Int): Int {
         if (nativeRedactionType == REDACTION_TYPE_NONE || entry == null) return nativeRedactionType
-        return if (shouldRevealRedactedEntry(entry)) REDACTION_TYPE_NONE else nativeRedactionType
+        val cfg = RemoteConfigClient.currentFresh()
+        if (!LockscreenRevealStateMachine.isRedactionTypeEligible(nativeRedactionType, cfg)) {
+            return nativeRedactionType
+        }
+        return if (shouldRevealRedactedEntry(entry, cfg)) REDACTION_TYPE_NONE else nativeRedactionType
     }
 
-    private fun shouldRevealRedactedEntry(entry: Any): Boolean {
+    private fun shouldRevealRedactedEntry(entry: Any, cfg: ConfigSnapshot): Boolean {
         // During view inflation, always keep FLAG_CONTENT_VIEW_PUBLIC required so mPublicLayout
         // remains ready for instant re-redaction on peeper detection or screen-off.
         if ((inflationDepth.get() ?: 0) > 0) return false
 
-        val cfg = RemoteConfigClient.currentFresh()
         if (!cfg.masterEnabled || !cfg.lockscreenRevealEnabled) return false
 
         // Strictly respect Xiaomi AppLock — query the real AppLock controller directly so a stale
@@ -257,6 +287,7 @@ object LockscreenRevealController {
         if (key != null && Looper.myLooper() == Looper.getMainLooper()) {
             val targetMap = passBuffer ?: eligibleEntries
             targetMap[key] = WeakReference(entry)
+            trackedProtectedKeys.add(key)
             activeUserId = NotificationCompatExtractor.extractUserId(entry)
         }
 
@@ -389,7 +420,9 @@ object LockscreenRevealController {
     private fun pruneDeadEligibleEntriesLocked() {
         val it = eligibleEntries.entries.iterator()
         while (it.hasNext()) {
-            if (it.next().value.get() == null) {
+            val entry = it.next()
+            if (entry.value.get() == null) {
+                trackedProtectedKeys.remove(entry.key)
                 it.remove()
             }
         }

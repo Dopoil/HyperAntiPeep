@@ -1,6 +1,7 @@
 package io.github.hyperantipeep.xposed.hooks
 
 import android.app.Notification
+import android.content.Context
 import android.service.notification.StatusBarNotification
 import android.view.View
 import io.github.hyperantipeep.xposed.HookRegistry
@@ -144,6 +145,81 @@ internal object NotificationCompatExtractor {
         if (obj == null) return null
         val visited = ArrayList<Any>(4)
         return extractSbnRecursive(obj, depth = 0, visited = visited)
+    }
+
+    /**
+     * Writes a boolean sensitivity flag (e.g. `hideSensitiveByAON`, `hideSensitiveByAppLock`) to
+     * every matching carrier reachable from [entry]:
+     * - HyperOS 3 stores these fields directly on `NotificationEntry`.
+     * - HyperOS 4 moved them onto `ExpandedNotification` (`entry.mSbn`).
+     *
+     * Updating every matching carrier keeps both OS3 and OS4 (as well as hybrid builds) strictly
+     * aligned and returns `true` if at least one field write succeeded.
+     */
+    fun setSensitiveFlag(entry: Any?, fieldName: String, value: Boolean): Boolean {
+        if (entry == null) return false
+        var wrote = HookRegistry.setFieldValue(entry, fieldName, value)
+        val unwrapped = unwrapEntry(entry)
+        if (unwrapped != null && unwrapped !== entry) {
+            if (HookRegistry.setFieldValue(unwrapped, fieldName, value)) {
+                wrote = true
+            }
+        }
+        val sbnCarrier = extractSbnCarrier(unwrapped ?: entry)
+        if (sbnCarrier != null && sbnCarrier !== entry && sbnCarrier !== unwrapped) {
+            if (HookRegistry.setFieldValue(sbnCarrier, fieldName, value)) {
+                wrote = true
+            }
+        }
+        return wrote
+    }
+
+    /**
+     * Reads a boolean sensitivity flag (`hideSensitiveByAON`, `hideSensitiveByAppLock`) from
+     * [entry] (HyperOS 3 `NotificationEntry`), falling back to the unwrapped entry and its
+     * `StatusBarNotification` / `ExpandedNotification` carrier (`entry.mSbn` on HyperOS 4).
+     */
+    fun getSensitiveFlag(entry: Any?, fieldName: String): Boolean? {
+        if (entry == null) return null
+        (HookRegistry.getFieldValue(entry, fieldName) as? Boolean)?.let { return it }
+        val unwrapped = unwrapEntry(entry)
+        if (unwrapped != null && unwrapped !== entry) {
+            (HookRegistry.getFieldValue(unwrapped, fieldName) as? Boolean)?.let { return it }
+        }
+        val sbnCarrier = extractSbnCarrier(unwrapped ?: entry)
+        if (sbnCarrier != null && sbnCarrier !== entry && sbnCarrier !== unwrapped) {
+            (HookRegistry.getFieldValue(sbnCarrier, fieldName) as? Boolean)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Extracts a [Context] from `SensitiveContentCoordinatorImpl`:
+     * - HyperOS 3 stores `context` / `mContext` directly on the coordinator.
+     * - HyperOS 4 moved it into `sensitiveContentCoordinatorInjector`
+     *   (`SensitiveContentCoordinatorInjectorImpl.context`).
+     */
+    fun extractCoordinatorContext(coordinator: Any?): Context? {
+        if (coordinator == null) return null
+        (HookRegistry.getFieldValue(coordinator, "context") as? Context)?.let { return it }
+        (HookRegistry.getFieldValue(coordinator, "mContext") as? Context)?.let { return it }
+        val injector = extractCoordinatorInjector(coordinator) ?: return null
+        (HookRegistry.getFieldValue(injector, "context") as? Context)?.let { return it }
+        (HookRegistry.getFieldValue(injector, "mContext") as? Context)?.let { return it }
+        return HookRegistry.getFieldValueByPredicate(injector) { field ->
+            !Modifier.isStatic(field.modifiers) && Context::class.java.isAssignableFrom(field.type)
+        } as? Context
+    }
+
+    fun extractCoordinatorInjector(coordinator: Any?): Any? {
+        if (coordinator == null) return null
+        HookRegistry.getFieldValue(coordinator, "sensitiveContentCoordinatorInjector")?.let { return it }
+        return HookRegistry.getFieldValueByPredicate(coordinator) { field ->
+            !Modifier.isStatic(field.modifiers) && (
+                field.name.contains("Injector", ignoreCase = true) ||
+                    field.type.name.contains("Injector", ignoreCase = true)
+                )
+        }
     }
 
     fun extractRow(obj: Any?): Any? {
@@ -433,6 +509,41 @@ internal object NotificationCompatExtractor {
             for (method in plan.entryMethods) {
                 val value = runCatching { method.invoke(obj) }.getOrNull() ?: continue
                 extractSbnRecursive(value, depth + 1, visited)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun extractSbnCarrier(obj: Any?): Any? {
+        if (obj == null) return null
+        extractStatusBarNotification(obj)?.let { return it }
+        val visited = ArrayList<Any>(4)
+        return extractSbnCarrierRecursive(obj, depth = 0, visited = visited)
+    }
+
+    private fun extractSbnCarrierRecursive(obj: Any, depth: Int, visited: MutableList<Any>): Any? {
+        if (obj is StatusBarNotification) return obj
+        if (isIgnoredObject(obj)) return null
+        if (visited.size >= MAX_VISITED_OBJECTS || visited.any { it === obj }) return null
+        visited.add(obj)
+
+        val plan = classPlanCache.computeIfAbsent(obj.javaClass, ::buildClassPlan)
+        for (field in plan.sbnFields) {
+            val value = runCatching { field.get(obj) }.getOrNull()
+            if (value != null) return value
+        }
+        for (method in plan.sbnMethods) {
+            val value = runCatching { method.invoke(obj) }.getOrNull()
+            if (value != null) return value
+        }
+        if (depth < MAX_RECURSION_DEPTH) {
+            for (field in plan.entryFields) {
+                val value = runCatching { field.get(obj) }.getOrNull() ?: continue
+                extractSbnCarrierRecursive(value, depth + 1, visited)?.let { return it }
+            }
+            for (method in plan.entryMethods) {
+                val value = runCatching { method.invoke(obj) }.getOrNull() ?: continue
+                extractSbnCarrierRecursive(value, depth + 1, visited)?.let { return it }
             }
         }
         return null

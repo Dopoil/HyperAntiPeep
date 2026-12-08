@@ -112,7 +112,7 @@ object RemoteConfigClient {
         return "bound=$bound mode=${snap.appFilterMode.wireValue} " +
             "listSize=${snap.filteredPackages.size} master=${snap.masterEnabled} " +
             "headsUp=${snap.headsUpEnabled} headsCall=${snap.headsCallEnabled} " +
-            "lockscreen=${snap.lockscreenRevealEnabled}"
+            "lockscreen=${snap.lockscreenRevealEnabled} lockscreenOtp=${snap.lockscreenRevealOtp}"
     }
 
     internal fun bindProviderForTest(provider: () -> SharedPreferences?): Boolean {

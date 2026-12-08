@@ -267,4 +267,28 @@ internal class LockscreenRevealStateMachine {
             revealChanged = false,
         )
     }
+
+    companion object {
+        const val REDACTION_TYPE_NONE = 0
+        const val REDACTION_TYPE_PUBLIC = 1
+        const val REDACTION_TYPE_OTP = 2
+
+        /**
+         * Determines whether a lockscreen notification with Android 16 / 17 [nativeRedactionType]
+         * is eligible for lockscreen face-reveal under [config].
+         *
+         * - `0` (`REDACTION_TYPE_NONE`): already plaintext -> unmanaged.
+         * - `1` (`REDACTION_TYPE_PUBLIC`): standard lockscreen redaction -> eligible when enabled.
+         * - `2` (`REDACTION_TYPE_OTP`): Android 16 / 17 OTP/verification-code protection ->
+         *   only eligible when the user enables [ConfigSnapshot.lockscreenRevealOtp].
+         */
+        fun isRedactionTypeEligible(nativeRedactionType: Int, config: ConfigSnapshot): Boolean {
+            if (!config.masterEnabled || !config.lockscreenRevealEnabled) return false
+            return when (nativeRedactionType) {
+                REDACTION_TYPE_NONE -> false
+                REDACTION_TYPE_OTP -> config.lockscreenRevealOtp
+                else -> true
+            }
+        }
+    }
 }

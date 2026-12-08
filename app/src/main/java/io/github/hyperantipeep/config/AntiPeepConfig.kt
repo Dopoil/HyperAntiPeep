@@ -81,6 +81,7 @@ data class ConfigSnapshot(
     val headsCallEnabled: Boolean = AntiPeepConfig.DEFAULT_HEADS_CALL_ENABLED,
     val lockscreenRevealEnabled: Boolean = AntiPeepConfig.DEFAULT_LOCKSCREEN_REVEAL_ENABLED,
     val lockscreenRevealMode: LockscreenRevealMode = LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF,
+    val lockscreenRevealOtp: Boolean = AntiPeepConfig.DEFAULT_LOCKSCREEN_REVEAL_OTP,
     val recheckIntervalMs: Int = AntiPeepConfig.DEFAULT_RECHECK_INTERVAL_MS,
     val backoffMaxMs: Int = AntiPeepConfig.DEFAULT_BACKOFF_MAX_MS,
     val hideGraceMs: Int = AntiPeepConfig.DEFAULT_HIDE_GRACE_MS,
@@ -138,6 +139,7 @@ object AntiPeepConfig {
     const val KEY_HEADS_CALL_ENABLED = "heads_call_enabled"
     const val KEY_LOCKSCREEN_REVEAL_ENABLED = "lockscreen_reveal_enabled"
     const val KEY_LOCKSCREEN_REVEAL_MODE = "lockscreen_reveal_mode"
+    const val KEY_LOCKSCREEN_REVEAL_OTP = "lockscreen_reveal_otp"
     const val KEY_RECHECK_INTERVAL_MS = "recheck_interval_ms"
     const val KEY_BACKOFF_MAX_MS = "backoff_max_ms"
     const val KEY_HIDE_GRACE_MS = "hide_grace_ms"
@@ -158,6 +160,7 @@ object AntiPeepConfig {
     const val DEFAULT_HEADS_UP_ENABLED = true
     const val DEFAULT_HEADS_CALL_ENABLED = true
     const val DEFAULT_LOCKSCREEN_REVEAL_ENABLED = false
+    const val DEFAULT_LOCKSCREEN_REVEAL_OTP = false
     const val DEFAULT_RECHECK_INTERVAL_MS = 600
     const val DEFAULT_BACKOFF_MAX_MS = 1000
     const val DEFAULT_HIDE_GRACE_MS = 1200
@@ -225,6 +228,7 @@ object AntiPeepConfig {
             lockscreenRevealMode = LockscreenRevealMode.fromWire(
                 safeString(KEY_LOCKSCREEN_REVEAL_MODE, LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF.wireValue)
             ),
+            lockscreenRevealOtp = safeBool(KEY_LOCKSCREEN_REVEAL_OTP, DEFAULT_LOCKSCREEN_REVEAL_OTP),
             recheckIntervalMs = recheck,
             backoffMaxMs = backoffMax,
             hideGraceMs = hideGrace,
@@ -259,6 +263,7 @@ object AntiPeepConfig {
             .putBoolean(KEY_HEADS_CALL_ENABLED, snapshot.headsCallEnabled)
             .putBoolean(KEY_LOCKSCREEN_REVEAL_ENABLED, snapshot.lockscreenRevealEnabled)
             .putString(KEY_LOCKSCREEN_REVEAL_MODE, snapshot.lockscreenRevealMode.wireValue)
+            .putBoolean(KEY_LOCKSCREEN_REVEAL_OTP, snapshot.lockscreenRevealOtp)
             .putInt(KEY_RECHECK_INTERVAL_MS, recheck)
             .putInt(KEY_BACKOFF_MAX_MS, backoffMax)
             .putInt(KEY_HIDE_GRACE_MS, hideGrace)

@@ -224,10 +224,8 @@ object HeadsUpAntiPeepController {
     fun captureSensitiveCoordinator(coordinator: Any?) {
         if (coordinator == null) return
         sensitiveCoordinatorRef = coordinator
-        captureContext(
-            HookRegistry.getFieldValue(coordinator, "context") as? Context
-                ?: HookRegistry.getFieldValue(coordinator, "mContext") as? Context,
-        )
+        captureContext(NotificationCompatExtractor.extractCoordinatorContext(coordinator))
+        NotificationRevealAnimator.captureSensitiveControllerFromCoordinator(coordinator)
         if (invalidateListMethod == null) {
             invalidateListMethod = HookRegistry.findMethod(
                 coordinator.javaClass,
@@ -302,6 +300,114 @@ object HeadsUpAntiPeepController {
         val userId = NotificationCompatExtractor.extractUserId(entry)
         runOnMain {
             pendingUserIdHint = userId
+        }
+    }
+
+    /**
+     * HyperOS 4 R8-inlined takeover for `HeadsUpSensitiveManager.requestAonResult(NotificationEntry)`
+     * when `MiAONManager.startAONFaceCheck()` is absent (inlined directly into `requestAonResult`).
+     *
+     * @return `true` when handled by our custom anti-peep engine (caller short-circuits native
+     *   `IMiAON.registerListener` / `dispatchFaceCheckFailed`), `false` to proceed with native AON.
+     */
+    fun onInlinedRequestAonResult(manager: Any, entry: Any?): Boolean {
+        onHeadsUpSensitiveManagerSeen(manager)
+        if (!shouldUseCustomBackend()) return false
+
+        val userId = NotificationCompatExtractor.extractUserId(entry)
+        val aonManager = HookRegistry.getFieldValue(manager, "aonManager") ?: miAonManagerRef
+        if (aonManager != null) {
+            miAonManagerRef = aonManager
+        }
+
+        val existingShouldHide = HookRegistry.getFieldValue(manager, "shouldHide")
+        if (existingShouldHide != null) {
+            refreshPurgeRunnable(manager)
+            runOnMain {
+                pendingUserIdHint = userId
+                startOrKeepSessionLocked(userId)
+            }
+            return true
+        }
+
+        if (aonManager != null) {
+            val listener = HookRegistry.getFieldValue(manager, "aonResultListener")
+            @Suppress("UNCHECKED_CAST")
+            val listeners = HookRegistry.getFieldValue(aonManager, "mAONResultListeners") as? MutableSet<Any>
+            if (listener != null && listeners != null && !listeners.contains(listener)) {
+                runCatching { listeners.add(listener) }
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        HookRegistry.setFieldValue(manager, "headsUpWaitUntil", now + 500L)
+        if (aonManager != null) {
+            HookRegistry.setFieldValue(aonManager, "serviceConnected", true)
+            HookRegistry.setFieldValue(aonManager, "startTime", now)
+            HookRegistry.setFieldValue(aonManager, "faceCheckListenerRegistered", true)
+        }
+
+        runOnMain {
+            pendingUserIdHint = userId
+            if (activeHeadsUpEntries.isEmpty() && latestShouldHide == null) {
+                latestShouldHide = true
+                HookRegistry.setFieldValue(manager, "shouldHide", java.lang.Boolean.TRUE)
+                dispatchSyntheticResultToMiAonLocked(shouldHide = true)
+            } else if (HookRegistry.getFieldValue(manager, "shouldHide") == null) {
+                val effective = latestShouldHide ?: true
+                HookRegistry.setFieldValue(manager, "shouldHide", java.lang.Boolean.valueOf(effective))
+                dispatchSyntheticResultToMiAonLocked(shouldHide = effective)
+            }
+            startOrKeepSessionLocked(userId)
+        }
+        return true
+    }
+
+    /**
+     * HyperOS 4 R8-inlined takeover for static
+     * `HeadsUpSensitiveManager.access$unregisterAONResultListener(HeadsUpSensitiveManager)`
+     * when `MiAONManager.endAONFaceCheck()` is absent.
+     */
+    fun onInlinedUnregisterAonListener(manager: Any): Boolean {
+        onHeadsUpSensitiveManagerSeen(manager)
+        if (!shouldUseCustomBackend()) return false
+
+        val aonManager = HookRegistry.getFieldValue(manager, "aonManager") ?: miAonManagerRef
+        if (aonManager != null) {
+            miAonManagerRef = aonManager
+        }
+        val listener = HookRegistry.getFieldValue(manager, "aonResultListener")
+
+        runOnMain {
+            if (activeHeadsUpEntries.isEmpty()) {
+                if (aonManager != null && listener != null) {
+                    @Suppress("UNCHECKED_CAST")
+                    val listeners = HookRegistry.getFieldValue(aonManager, "mAONResultListeners") as? MutableSet<Any>
+                    runCatching { listeners?.remove(listener) }
+                }
+                stopSessionLocked("inlined_unregister_idle")
+                if (aonManager != null) {
+                    HookRegistry.setFieldValue(aonManager, "faceCheckListenerRegistered", false)
+                    HookRegistry.setFieldValue(aonManager, "startTime", 0L)
+                    HookRegistry.setFieldValue(aonManager, "resultTime", Long.MAX_VALUE)
+                }
+            } else {
+                ModuleLog.d(
+                    "[SystemUI] Keeping live anti-peep session active on inlined unregister " +
+                        "(pinnedHeadsUp=${activeHeadsUpEntries.size})"
+                )
+            }
+        }
+        return true
+    }
+
+    private fun refreshPurgeRunnable(manager: Any) {
+        val handler = HookRegistry.getFieldValue(manager, "mHandler") as? Handler ?: return
+        val runnable = HookRegistry.getFieldValue(manager, "runnable") as? Runnable ?: return
+        val delay = (HookRegistry.getFieldValue(manager, "DELAY_PURGE_AON_RESULT") as? Long) ?: 1_000L
+        runCatching {
+            handler.removeCallbacks(runnable)
+            handler.postDelayed(runnable, delay)
         }
     }
 
@@ -387,6 +493,7 @@ object HeadsUpAntiPeepController {
 
         runOnMain {
             pruneStaleEntriesLocked("onHeadsUpShown")
+            val alreadyTrackedSameEntry = activeHeadsUpEntries[key]?.entryRef?.get() === entry
             activeHeadsUpEntries[key] = TrackedHeadsUpEntry(
                 entryRef = WeakReference(entry),
                 addedAtMs = SystemClock.elapsedRealtime(),
@@ -396,32 +503,37 @@ object HeadsUpAntiPeepController {
             mainHandler.removeCallbacks(staleSweepRunnable)
             mainHandler.postDelayed(staleSweepRunnable, STALE_SWEEP_INTERVAL_MS)
 
-            // Always land fail-closed on initial frame; if owner was already verified during
-            // pre-display inflation, bloom open smoothly with our 120Hz spring right after attach.
             val hideNow = latestShouldHide ?: true
-            applyHideStateToEntryLocked(entry, shouldHide = true, animated = false)
-            if (!hideNow) {
-                mainHandler.postDelayed(
-                    {
-                        val tracked = activeHeadsUpEntries[key]?.entryRef?.get()
-                        if (tracked !== entry || latestShouldHide != false) return@postDelayed
-                        val row = NotificationCompatExtractor.extractRow(entry) as? android.view.View
-                        if (row != null && (!row.isAttachedToWindow || row.height <= 0)) {
-                            row.post {
-                                if (activeHeadsUpEntries[key]?.entryRef?.get() === entry && latestShouldHide == false) {
-                                    applyHideStateToEntryLocked(entry, shouldHide = false, animated = true)
+            if (alreadyTrackedSameEntry && !hideNow) {
+                // Entry is already tracked and revealed; avoid flashing it back to hidden on re-entry.
+                applyHideStateToEntryLocked(entry, shouldHide = false, animated = false)
+            } else {
+                // Always land fail-closed on initial frame; if owner was already verified during
+                // pre-display inflation, bloom open smoothly with our 120Hz spring right after attach.
+                applyHideStateToEntryLocked(entry, shouldHide = true, animated = false)
+                if (!hideNow) {
+                    mainHandler.postDelayed(
+                        {
+                            val tracked = activeHeadsUpEntries[key]?.entryRef?.get()
+                            if (tracked !== entry || latestShouldHide != false) return@postDelayed
+                            val row = NotificationCompatExtractor.extractRow(entry) as? android.view.View
+                            if (row != null && (!row.isAttachedToWindow || row.height <= 0)) {
+                                row.post {
+                                    if (activeHeadsUpEntries[key]?.entryRef?.get() === entry && latestShouldHide == false) {
+                                        applyHideStateToEntryLocked(entry, shouldHide = false, animated = true)
+                                    }
                                 }
+                            } else {
+                                applyHideStateToEntryLocked(entry, shouldHide = false, animated = true)
                             }
-                        } else {
-                            applyHideStateToEntryLocked(entry, shouldHide = false, animated = true)
-                        }
-                    },
-                    80L,
-                )
+                        },
+                        80L,
+                    )
+                }
             }
             ModuleLog.d(
                 "[SystemUI] Heads-up tracked: key=$key userId=$userId hideNow=$hideNow " +
-                    "active=${activeHeadsUpEntries.size}"
+                    "reentry=$alreadyTrackedSameEntry active=${activeHeadsUpEntries.size}"
             )
         }
     }
@@ -442,8 +554,8 @@ object HeadsUpAntiPeepController {
                 {
                     if (key !in activeHeadsUpEntries) {
                         val realAppLock = NotificationRevealAnimator.isRealAppLockHidden(removed)
-                        HookRegistry.setFieldValue(removed, "hideSensitiveByAON", false)
-                        HookRegistry.setFieldValue(removed, "hideSensitiveByAppLock", realAppLock)
+                        NotificationCompatExtractor.setSensitiveFlag(removed, "hideSensitiveByAON", false)
+                        NotificationCompatExtractor.setSensitiveFlag(removed, "hideSensitiveByAppLock", realAppLock)
                     }
                 },
                 DISMISS_CLEANUP_DELAY_MS,
@@ -461,8 +573,8 @@ object HeadsUpAntiPeepController {
             mainHandler.removeCallbacks(staleSweepRunnable)
             for (entry in snapshot) {
                 val realAppLock = NotificationRevealAnimator.isRealAppLockHidden(entry)
-                HookRegistry.setFieldValue(entry, "hideSensitiveByAON", false)
-                HookRegistry.setFieldValue(entry, "hideSensitiveByAppLock", realAppLock)
+                NotificationCompatExtractor.setSensitiveFlag(entry, "hideSensitiveByAON", false)
+                NotificationCompatExtractor.setSensitiveFlag(entry, "hideSensitiveByAppLock", realAppLock)
             }
             teardownIfNoActiveHeadsUpLocked(reason)
             ModuleLog.d("[SystemUI] Cleared all tracked heads-up entries ($reason)")
@@ -648,11 +760,10 @@ object HeadsUpAntiPeepController {
     private fun applyHideStateToEntryLocked(entry: Any, shouldHide: Boolean, animated: Boolean) {
         val realAppLock = NotificationRevealAnimator.isRealAppLockHidden(entry)
         val effectiveHide = shouldHide || realAppLock
-        HookRegistry.setFieldValue(entry, "hideSensitiveByAON", shouldHide)
-        // HyperOS 3 mirrors hideSensitiveByAON into hideSensitiveByAppLock inside
-        // SensitiveContentCoordinatorImpl.onBeforeSort and reads hideSensitiveByAppLock inside
-        // MiuiExpandableNotificationRow.shouldShowPublic(); keep both fields strictly aligned.
-        HookRegistry.setFieldValue(entry, "hideSensitiveByAppLock", effectiveHide)
+        NotificationCompatExtractor.setSensitiveFlag(entry, "hideSensitiveByAON", shouldHide)
+        // HyperOS 3 mirrors hideSensitiveByAON into hideSensitiveByAppLock on NotificationEntry
+        // (and HyperOS 4 mirrors both onto entry.mSbn / ExpandedNotification); keep them aligned.
+        NotificationCompatExtractor.setSensitiveFlag(entry, "hideSensitiveByAppLock", effectiveHide)
 
         val row = NotificationCompatExtractor.extractRow(entry) ?: return
         NotificationRevealAnimator.applySensitiveState(

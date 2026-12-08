@@ -34,6 +34,8 @@ object InCallUiHooks : ScopeHookHandler {
         "com.android.incallui.StatusBarNotifier",
         "com.android.incallui.MiuiStatusBarNotifier",
     )
+    private const val FOCUS_AI_ASSIST_VIEW_CLASS =
+        "com.android.incallui.FocusNotificationIncomingAiAssistView"
     private const val OP_PACKAGE = "com.android.incallui"
 
     override val scope: TargetScope = TargetScope.INCALL_UI
@@ -270,6 +272,55 @@ object InCallUiHooks : ScopeHookHandler {
             }
         }
         track("InCallUI:StatusBarNotifier.onStateChange", stateChangeHooked)
+
+        // 8. Optional HyperOS 4 leak guard: suppress FocusNotificationIncomingSummaryView
+        //    (contact profile & AI call summary) while redacted, routing cleanly to the standard
+        //    FocusNotificationIncomingView; restored automatically on resendNotification after reveal.
+        for (m in registry.findAllMethodsByName(sbnClass, "shouldShowContactProfileSummary")
+            .filter { it.returnType == Boolean::class.javaPrimitiveType }
+        ) {
+            val ok = registry.hookProtected(
+                m,
+                "InCallUI:StatusBarNotifier.shouldShowContactProfileSummary/${m.parameterCount}",
+                XposedInterface.Hooker { chain ->
+                    val call = findCallArg(chain.args)
+                    if (shouldRedactCurrentBuild() || shouldRedactCallTitleOrText(call)) {
+                        return@Hooker false
+                    }
+                    chain.proceed()
+                },
+            )
+            if (ok) {
+                ModuleLog.i("[InCallUI] Guarded OS4 contact profile summary (${m.parameterCount} args)")
+            }
+        }
+
+        // 9. Optional HyperOS 4 leak guard: hide yellow-page AI quick reply buttons while redacted
+        //    so caller category is not indirectly leaked; restores automatically on resendNotification.
+        val aiAssistViewClass = registry.findClass(FOCUS_AI_ASSIST_VIEW_CLASS, classLoader)
+        for (m in registry.findAllMethodsByName(aiAssistViewClass, "setAiReplyDecisions")
+            .filter { it.parameterCount >= 1 && List::class.java.isAssignableFrom(it.parameterTypes[0]) }
+        ) {
+            val ok = registry.hookProtected(
+                m,
+                "InCallUI:FocusNotificationIncomingAiAssistView.setAiReplyDecisions/${m.parameterCount}",
+                XposedInterface.Hooker { chain ->
+                    if (shouldRedactCurrentBuild()) {
+                        val modifiedArgs = chain.args.toTypedArray()
+                        @Suppress("UNCHECKED_CAST")
+                        modifiedArgs[0] = InCallAntiPeepStateMachine.filterAiReplyDecisions(
+                            modifiedArgs[0] as? List<Any?>,
+                            shouldHide = true,
+                        )
+                        return@Hooker chain.proceed(modifiedArgs)
+                    }
+                    chain.proceed()
+                },
+            )
+            if (ok) {
+                ModuleLog.i("[InCallUI] Guarded OS4 AI assist quick-reply decisions (${m.parameterCount} args)")
+            }
+        }
 
         return HookReport(scope, attempted, succeeded, failed)
     }

@@ -30,7 +30,10 @@ import io.github.libxposed.api.XposedModule
  *   to drive clean wake/unlock/occlude lifecycle transitions.
  */
 object SystemUiHooks : ScopeHookHandler {
-    private const val SYSTEM_UI_APP_CLASS = "com.android.systemui.SystemUIApplication"
+    private val SYSTEM_UI_APP_CANDIDATES = listOf(
+        "com.android.systemui.SystemUIApplication",
+        "com.android.systemui.application.impl.SystemUIApplicationImpl",
+    )
     private const val MI_AON_MANAGER_CLASS = "com.miui.systemui.aon.MiAONManager"
     private val HEADS_UP_SENSITIVE_MGR_CANDIDATES = listOf(
         "com.android.systemui.statusbar.notification.aon.HeadsUpSensitiveManager",
@@ -47,6 +50,9 @@ object SystemUiHooks : ScopeHookHandler {
         "com.android.systemui.statusbar.notification.interruption.HeadsUpViewBinder",
         "com.android.systemui.statusbar.notification.headsup.HeadsUpViewBinder",
     )
+    private val HEADS_UP_COORDINATOR_CANDIDATES = listOf(
+        "com.android.systemui.statusbar.notification.collection.coordinator.HeadsUpCoordinator",
+    )
     private val SENSITIVE_CONTENT_COORDINATOR_CANDIDATES = listOf(
         "com.android.systemui.statusbar.notification.collection.coordinator.SensitiveContentCoordinatorImpl",
         "com.miui.systemui.notification.collection.coordinator.MiuiSensitiveContentCoordinatorImpl",
@@ -61,6 +67,8 @@ object SystemUiHooks : ScopeHookHandler {
         "com.android.systemui.statusbar.StatusBarStateControllerImpl"
     private const val NOTIF_ROW_BINDER_CLASS =
         "com.android.systemui.statusbar.notification.collection.inflation.NotificationRowBinderImpl"
+    private const val PREPARATION_COORDINATOR_CLASS =
+        "com.android.systemui.statusbar.notification.collection.coordinator.PreparationCoordinator"
 
     override val scope: TargetScope = TargetScope.SYSTEM_UI
 
@@ -84,7 +92,10 @@ object SystemUiHooks : ScopeHookHandler {
         // === Stage 2: Heads-up anti-peep ===
 
         // 0. Early application context bootstrap -> starts AntiPeepEngine & registers system_server relay
-        val sysUiAppClass = registry.findClass(SYSTEM_UI_APP_CLASS, classLoader)
+        val sysUiAppClass = registry.findClassAny(SYSTEM_UI_APP_CANDIDATES, classLoader)
+        if (sysUiAppClass != null) {
+            ModuleLog.d("[SystemUI] Resolved application class: ${sysUiAppClass.name}")
+        }
         track(
             "SystemUI:SystemUIApplication.onCreate",
             registry.hookProtected(
@@ -122,7 +133,10 @@ object SystemUiHooks : ScopeHookHandler {
         }
 
         // 2. MiAONManager bridge (bind / startAONFaceCheck / endAONFaceCheck)
+        //    On HyperOS 4, R8 inlines startAONFaceCheck into HeadsUpSensitiveManager.requestAonResult
+        //    and endAONFaceCheck into static HeadsUpSensitiveManager.access$unregisterAONResultListener.
         val aonClass = registry.findClass(MI_AON_MANAGER_CLASS, classLoader)
+        val hsmClass = registry.findClassAny(HEADS_UP_SENSITIVE_MGR_CANDIDATES, classLoader)
         track(
             "SystemUI:MiAONManager.bind",
             registry.hookProtected(
@@ -137,10 +151,10 @@ object SystemUiHooks : ScopeHookHandler {
                 },
             ),
         )
-        track(
-            "SystemUI:MiAONManager.startAONFaceCheck",
+        val startAonMethod = registry.findMethod(aonClass, "startAONFaceCheck")
+        val directStartAonHooked = if (startAonMethod != null) {
             registry.hookProtected(
-                registry.findMethod(aonClass, "startAONFaceCheck"),
+                startAonMethod,
                 "SystemUI:MiAONManager.startAONFaceCheck",
                 XposedInterface.Hooker { chain ->
                     val target = chain.thisObject
@@ -149,12 +163,15 @@ object SystemUiHooks : ScopeHookHandler {
                     }
                     chain.proceed()
                 },
-            ),
-        )
-        track(
-            "SystemUI:MiAONManager.endAONFaceCheck",
+            )
+        } else {
+            false
+        }
+
+        val endAonMethod = registry.findMethod(aonClass, "endAONFaceCheck")
+        var endAonHooked = if (endAonMethod != null) {
             registry.hookProtected(
-                registry.findMethod(aonClass, "endAONFaceCheck"),
+                endAonMethod,
                 "SystemUI:MiAONManager.endAONFaceCheck",
                 XposedInterface.Hooker { chain ->
                     val target = chain.thisObject
@@ -163,11 +180,39 @@ object SystemUiHooks : ScopeHookHandler {
                     }
                     chain.proceed()
                 },
-            ),
-        )
+            )
+        } else {
+            false
+        }
+        if (!endAonHooked && hsmClass != null) {
+            val inlinedUnregister = registry.findMethod(
+                hsmClass,
+                "access\$unregisterAONResultListener",
+                hsmClass,
+            )
+            if (inlinedUnregister != null) {
+                endAonHooked = registry.hookProtected(
+                    inlinedUnregister,
+                    "SystemUI:HeadsUpSensitiveManager.access\$unregisterAONResultListener",
+                    XposedInterface.Hooker { chain ->
+                        val mgr = chain.getArg(0)
+                        if (mgr != null && HeadsUpAntiPeepController.onInlinedUnregisterAonListener(mgr)) {
+                            return@Hooker null
+                        }
+                        chain.proceed()
+                    },
+                )
+                if (endAonHooked) {
+                    ModuleLog.i(
+                        "[SystemUI] MiAONManager.endAONFaceCheck inlined -> bridged via " +
+                            "HeadsUpSensitiveManager.access\$unregisterAONResultListener"
+                    )
+                }
+            }
+        }
+        track("SystemUI:MiAONManager.endAONFaceCheck", endAonHooked)
 
         // 3. HeadsUpSensitiveManager hooks (shouldApplyAON / requestAonResult / purge runnable)
-        val hsmClass = registry.findClassAny(HEADS_UP_SENSITIVE_MGR_CANDIDATES, classLoader)
         val shouldApplyMethods = registry.findAllMethodsByName(hsmClass, "shouldApplyAON")
             .filter { it.parameterCount >= 1 }
         var shouldApplyHooked = false
@@ -204,6 +249,11 @@ object SystemUiHooks : ScopeHookHandler {
                         val mgr = chain.thisObject
                         val entry = chain.getArg(0)
                         if (mgr != null) {
+                            if (!directStartAonHooked &&
+                                HeadsUpAntiPeepController.onInlinedRequestAonResult(mgr, entry)
+                            ) {
+                                return@Hooker null
+                            }
                             HeadsUpAntiPeepController.onRequestAonResult(mgr, entry)
                         }
                         chain.proceed()
@@ -213,6 +263,13 @@ object SystemUiHooks : ScopeHookHandler {
                 requestAonHooked = true
             }
         }
+        if (!directStartAonHooked && requestAonHooked) {
+            ModuleLog.i(
+                "[SystemUI] MiAONManager.startAONFaceCheck inlined -> bridged via " +
+                    "HeadsUpSensitiveManager.requestAonResult"
+            )
+        }
+        track("SystemUI:MiAONManager.startAONFaceCheck", directStartAonHooked || requestAonHooked)
         track("SystemUI:HeadsUpSensitiveManager.requestAonResult", requestAonHooked)
 
         val purgeClass = registry.findClass(HEADS_UP_SENSITIVE_PURGE_RUNNABLE_CLASS, classLoader)
@@ -231,7 +288,7 @@ object SystemUiHooks : ScopeHookHandler {
             ),
         )
 
-        // 4. Heads-up manager live tracking (showNotification / onEntryRemoved + releaseAll fallback)
+        // 4. Heads-up manager live tracking (showNotification / onEntryAdded fallback, onEntryRemoved + releaseAll)
         val hunMgrClass = registry.findClassAny(BASE_HEADS_UP_MGR_CANDIDATES, classLoader)
         val showMethods = registry.findAllMethodsByName(hunMgrClass, "showNotification")
             .filter { it.parameterCount >= 1 }
@@ -249,6 +306,30 @@ object SystemUiHooks : ScopeHookHandler {
                 )
             ) {
                 showHooked = true
+            }
+        }
+        if (!showHooked) {
+            // HyperOS 4 inlines showNotification into HeadsUpCoordinatorInjectorImpl and calls
+            // HeadsUpManagerImpl.onEntryAdded(HeadsUpEntry, PinnedStatus).
+            val addedMethods = registry.findAllMethodsByName(hunMgrClass, "onEntryAdded")
+                .filter { it.parameterCount >= 1 }
+            for (m in addedMethods) {
+                if (registry.hookProtected(
+                        m,
+                        "SystemUI:HeadsUpManager.onEntryAdded/${m.parameterCount}",
+                        XposedInterface.Hooker { chain ->
+                            val headsUpEntry = chain.getArg(0)
+                            val res = chain.proceed()
+                            HeadsUpAntiPeepController.onHeadsUpShown(headsUpEntry)
+                            res
+                        },
+                    )
+                ) {
+                    showHooked = true
+                }
+            }
+            if (showHooked) {
+                ModuleLog.i("[SystemUI] HeadsUpManager.showNotification inlined -> bridged via onEntryAdded")
             }
         }
         track("SystemUI:BaseHeadsUpManager.showNotification", showHooked)
@@ -324,6 +405,45 @@ object SystemUiHooks : ScopeHookHandler {
                 )
             ) {
                 bindHooked = true
+            }
+        }
+        if (!bindHooked) {
+            // HyperOS 4 inlines HeadsUpViewBinder.bindHeadsUpView into HeadsUpCoordinator.bindForAsyncHeadsUp(PostedEntry)
+            val coordClass = registry.findClassAny(HEADS_UP_COORDINATOR_CANDIDATES, classLoader)
+            val asyncBindMethods = registry.findAllMethodsByName(coordClass, "bindForAsyncHeadsUp")
+                .filter { it.parameterCount >= 1 }
+            for (m in asyncBindMethods) {
+                if (registry.hookProtected(
+                        m,
+                        "SystemUI:HeadsUpCoordinator.bindForAsyncHeadsUp/${m.parameterCount}",
+                        XposedInterface.Hooker { chain ->
+                            val coordinator = chain.thisObject
+                            val postedEntry = chain.getArg(0)
+                            if (coordinator != null && postedEntry != null) {
+                                val entry = HookRegistry.getFieldValue(postedEntry, "entry")
+                                    ?: NotificationCompatExtractor.unwrapEntry(postedEntry)
+                                val binder = HookRegistry.getFieldValue(coordinator, "mHeadsUpViewBinder")
+                                    ?: HookRegistry.getFieldValueByPredicate(coordinator) { field ->
+                                        field.type.simpleName.contains("HeadsUpViewBinder")
+                                    }
+                                if (binder != null && entry != null &&
+                                    HeadsUpAntiPeepController.shouldEnsurePublicContentView(entry)
+                                ) {
+                                    ensurePublicViewRequired(binder, entry)
+                                }
+                            }
+                            chain.proceed()
+                        },
+                    )
+                ) {
+                    bindHooked = true
+                }
+            }
+            if (bindHooked) {
+                ModuleLog.i(
+                    "[SystemUI] HeadsUpViewBinder.bindHeadsUpView inlined -> bridged via " +
+                        "HeadsUpCoordinator.bindForAsyncHeadsUp"
+                )
             }
         }
         track("SystemUI:HeadsUpViewBinder.bindHeadsUpView", bindHooked)
@@ -407,7 +527,10 @@ object SystemUiHooks : ScopeHookHandler {
         }
         track("SystemUI:NotificationLockscreenUserManagerImpl.redaction", redactionHooked)
 
-        // 9. NotificationRowBinderImpl.inflateContentViews (all overloads for Android 15/16/17)
+        // 9. Inflation guards: preserve FLAG_CONTENT_VIEW_PUBLIC (mPublicLayout) during lockscreen reveal
+        //    - HyperOS 3 calls needsRedaction inside NotificationRowBinderImpl.inflateContentViews.
+        //    - HyperOS 4 (Android 17) computes NotifUiAdjustment.redactionType via getRedactionType
+        //      inside PreparationCoordinator.inflateRequiredNotifViews before calling inflateContentViews.
         val rowBinderClass = registry.findClass(NOTIF_ROW_BINDER_CLASS, classLoader)
         val inflateMethods = registry.findAllMethodsByName(rowBinderClass, "inflateContentViews")
         var inflateHooked = false
@@ -418,7 +541,21 @@ object SystemUiHooks : ScopeHookHandler {
                     XposedInterface.Hooker { chain ->
                         LockscreenRevealController.enterInflation()
                         try {
-                            chain.proceed()
+                            val res = chain.proceed()
+                            // Secondary safeguard for future Android builds if a caller bypasses
+                            // PreparationCoordinator and passes Params(redactionType = 0).
+                            val binder = chain.thisObject
+                            val entry = chain.args.firstOrNull()
+                            val params = chain.args.getOrNull(1)
+                            if (binder != null && entry != null && params != null &&
+                                LockscreenRevealController.isTrackedProtectedEntry(entry)
+                            ) {
+                                val redactionType = HookRegistry.getFieldValue(params, "redactionType") as? Int
+                                if (redactionType == 0) {
+                                    ensurePublicViewRequired(binder, entry)
+                                }
+                            }
+                            res
                         } finally {
                             LockscreenRevealController.exitInflation()
                         }
@@ -429,6 +566,26 @@ object SystemUiHooks : ScopeHookHandler {
             }
         }
         track("SystemUI:NotificationRowBinderImpl.inflateContentViews", inflateHooked)
+
+        val prepCoordClass = registry.findClass(PREPARATION_COORDINATOR_CLASS, classLoader)
+        val prepInflateMethods = registry.findAllMethodsByName(prepCoordClass, "inflateRequiredNotifViews")
+        for (m in prepInflateMethods) {
+            val guarded = registry.hookProtected(
+                m,
+                "SystemUI:PreparationCoordinator.inflateRequiredNotifViews/${m.parameterCount}",
+                XposedInterface.Hooker { chain ->
+                    LockscreenRevealController.enterInflation()
+                    try {
+                        chain.proceed()
+                    } finally {
+                        LockscreenRevealController.exitInflation()
+                    }
+                },
+            )
+            if (guarded) {
+                ModuleLog.d("[SystemUI] Guarded PreparationCoordinator.inflateRequiredNotifViews/${m.parameterCount}")
+            }
+        }
 
         // 10. KeyguardStateControllerImpl.notifyKeyguardState (all boolean overloads)
         val kgStateClass = registry.findClass(KEYGUARD_STATE_CTRL_CLASS, classLoader)
@@ -498,10 +655,11 @@ object SystemUiHooks : ScopeHookHandler {
         return HookReport(scope, attempted, succeeded, failed)
     }
 
-    private fun ensurePublicViewRequired(headsUpViewBinder: Any, entry: Any) {
+    private fun ensurePublicViewRequired(holder: Any, entry: Any) {
         runCatching {
-            val stage = HookRegistry.getFieldValue(headsUpViewBinder, "mStage")
-                ?: HookRegistry.getFieldValueByPredicate(headsUpViewBinder) { field ->
+            val stage = HookRegistry.getFieldValue(holder, "mStage")
+                ?: HookRegistry.getFieldValue(holder, "mRowContentBindStage")
+                ?: HookRegistry.getFieldValueByPredicate(holder) { field ->
                     field.type.simpleName.contains("RowContentBindStage") ||
                         HookRegistry.findMethodByArity(field.type, "getStageParams", 1) != null
                 }

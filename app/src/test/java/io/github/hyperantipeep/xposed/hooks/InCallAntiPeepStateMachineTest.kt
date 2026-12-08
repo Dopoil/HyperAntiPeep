@@ -84,4 +84,21 @@ class InCallAntiPeepStateMachineTest {
         assertEquals("Incoming call", InCallAntiPeepStateMachine.redactedTitle(Locale.US))
         assertEquals("Caller info hidden", InCallAntiPeepStateMachine.redactedSubtitle(Locale.US))
     }
+
+    @Test
+    fun filtersOs4AiReplyDecisionsOnlyWhileRedacted() {
+        val decisions = listOf("放门口", "放快递柜")
+        assertEquals(
+            emptyList<String>(),
+            InCallAntiPeepStateMachine.filterAiReplyDecisions(decisions, shouldHide = true),
+        )
+        assertEquals(
+            decisions,
+            InCallAntiPeepStateMachine.filterAiReplyDecisions(decisions, shouldHide = false),
+        )
+        assertEquals(
+            emptyList<String>(),
+            InCallAntiPeepStateMachine.filterAiReplyDecisions<String>(null, shouldHide = true),
+        )
+    }
 }
