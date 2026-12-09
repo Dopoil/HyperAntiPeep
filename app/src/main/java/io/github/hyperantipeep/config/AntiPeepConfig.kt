@@ -21,7 +21,7 @@ enum class DetectionBackendMode(val wireValue: String) {
 
     companion object {
         fun fromWire(value: String?): DetectionBackendMode {
-            return entries.firstOrNull { it.wireValue == value } ?: AUTO
+            return entries.firstOrNull { it.wireValue == value } ?: AntiPeepConfig.DEFAULT_BACKEND_MODE
         }
     }
 }
@@ -76,7 +76,7 @@ enum class TuningPreset(
 
 data class ConfigSnapshot(
     val masterEnabled: Boolean = AntiPeepConfig.DEFAULT_MASTER_ENABLED,
-    val backendMode: DetectionBackendMode = DetectionBackendMode.AUTO,
+    val backendMode: DetectionBackendMode = AntiPeepConfig.DEFAULT_BACKEND_MODE,
     val headsUpEnabled: Boolean = AntiPeepConfig.DEFAULT_HEADS_UP_ENABLED,
     val headsCallEnabled: Boolean = AntiPeepConfig.DEFAULT_HEADS_CALL_ENABLED,
     val lockscreenRevealEnabled: Boolean = AntiPeepConfig.DEFAULT_LOCKSCREEN_REVEAL_ENABLED,
@@ -157,6 +157,7 @@ object AntiPeepConfig {
     const val KEY_DEBUG_LOG = "debug_log"
 
     const val DEFAULT_MASTER_ENABLED = true
+    val DEFAULT_BACKEND_MODE = DetectionBackendMode.FORCE_2D_FACE
     const val DEFAULT_HEADS_UP_ENABLED = true
     const val DEFAULT_HEADS_CALL_ENABLED = true
     const val DEFAULT_LOCKSCREEN_REVEAL_ENABLED = false
@@ -220,7 +221,7 @@ object AntiPeepConfig {
         return ConfigSnapshot(
             masterEnabled = safeBool(KEY_MASTER_ENABLED, DEFAULT_MASTER_ENABLED),
             backendMode = DetectionBackendMode.fromWire(
-                safeString(KEY_BACKEND_MODE, DetectionBackendMode.AUTO.wireValue)
+                safeString(KEY_BACKEND_MODE, DEFAULT_BACKEND_MODE.wireValue)
             ),
             headsUpEnabled = safeBool(KEY_HEADS_UP_ENABLED, DEFAULT_HEADS_UP_ENABLED),
             headsCallEnabled = safeBool(KEY_HEADS_CALL_ENABLED, DEFAULT_HEADS_CALL_ENABLED),

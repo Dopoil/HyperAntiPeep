@@ -6,6 +6,8 @@ import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
 import io.github.hyperantipeep.xposed.RemoteConfigClient
 import io.github.libxposed.api.XposedInterface
+import java.lang.reflect.Field
+import java.lang.reflect.Modifier
 
 /**
  * Unlocks HyperOS's built-in multi-face AON feature gate (`support_multiple_faces_aon`)
@@ -80,11 +82,40 @@ object FeatureFlagHooks {
     ): Boolean {
         val configsClass = registry.findClass(MIUI_CONFIGS_CLASS, classLoader) ?: return false
         val field = registry.findField(configsClass, MIUI_CONFIGS_FIELD) ?: return false
-        return runCatching {
+        return syncBooleanField(field, enabled)
+    }
+
+    internal fun syncBooleanField(field: Field, enabled: Boolean): Boolean {
+        field.isAccessible = true
+        val current = runCatching { field.getBoolean(null) }.getOrNull()
+        if (current == enabled) {
+            return true
+        }
+        val directResult = runCatching {
             field.setBoolean(null, enabled)
             true
-        }.onFailure { tr ->
-            ModuleLog.w("[SystemUI] Failed to update $MIUI_CONFIGS_CLASS.$MIUI_CONFIGS_FIELD", tr)
-        }.getOrDefault(false)
+        }
+        if (directResult.isSuccess) return true
+
+        val failure = directResult.exceptionOrNull()
+        if (failure is IllegalAccessException && Modifier.isFinal(field.modifiers)) {
+            val unfinalized = runCatching {
+                val accessFlagsField = Field::class.java.getDeclaredField("accessFlags").apply {
+                    isAccessible = true
+                }
+                accessFlagsField.setInt(field, field.modifiers and Modifier.FINAL.inv())
+                field.setBoolean(null, enabled)
+                true
+            }.getOrDefault(false)
+            if (unfinalized) return true
+            ModuleLog.d(
+                "[SystemUI] ${field.declaringClass.simpleName}.${field.name} is immutable static final " +
+                    "(${failure.message}); relying on FeatureParser hook"
+            )
+            return false
+        }
+
+        ModuleLog.w("[SystemUI] Failed to update ${field.declaringClass.name}.${field.name}", failure)
+        return false
     }
 }

@@ -17,6 +17,51 @@ import io.github.libxposed.api.XposedModule
 import java.util.concurrent.ConcurrentHashMap
 
 /**
+ * Pure decision logic for determining whether a device has BOTH functional native HyperOS AON
+ * hardware AND stock heads-up anti-peep support out of the box.
+ */
+internal object HardwareAonProbePolicy {
+    /**
+     * Resolves [AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT] vs
+     * [AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT].
+     *
+     * @param hasAonPackage Whether `com.xiaomi.aon` is installed.
+     * @param declaredHalCount Count from `ServiceManager.getDeclaredInstances(IAlwaysOn)`, or `null`
+     *   if the hidden API threw / became restricted (e.g. Android 17 / HyperOS 4).
+     * @param directHalPresent Whether `ServiceManager.isDeclared` / `checkService` found a live
+     *   `vendor.xiaomi.hardware.aon.IAlwaysOn/{miaonservicehal,default}` instance.
+     * @param aonFacePropSupported Whether `ro.miui.support.aon.facev2` or `ro.miui.support.aon.face`
+     *   indicates AON face hardware support.
+     * @param nativeHeadsUpAonFeatureEnabled Result of reading unhooked stock `FeatureParser`
+     *   (`support_multiple_faces_aon || support_owner_faces_aon`) inside `system_server`, or `null`
+     *   if `FeatureParser` could not be queried. Explicitly `false` prevents yielding to native AON
+     *   on hardware-AON devices whose stock ROM disabled notification anti-peep.
+     */
+    fun resolveHardwareAonState(
+        hasAonPackage: Boolean,
+        declaredHalCount: Int?,
+        directHalPresent: Boolean,
+        aonFacePropSupported: Boolean,
+        nativeHeadsUpAonFeatureEnabled: Boolean?,
+    ): Int {
+        if (!hasAonPackage) return AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT
+        if (nativeHeadsUpAonFeatureEnabled == false) return AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT
+
+        val hasHardwareEvidence = when {
+            (declaredHalCount ?: 0) > 0 -> true
+            directHalPresent -> true
+            declaredHalCount == null && aonFacePropSupported -> true
+            else -> false
+        }
+        return if (hasHardwareEvidence) {
+            AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT
+        } else {
+            AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT
+        }
+    }
+}
+
+/**
  * {@code system_server} hooks for HyperOS:
  * 1. Piggybacks an SELinux-safe Binder IPC channel on {@code miui.security.ISecurityManager$Stub}
  *    (hosted by {@code com.miui.server.SecurityManagerService}, registered as {@code "security"})
@@ -38,6 +83,18 @@ object SystemServerHooks : ScopeHookHandler {
     private const val FALLBACK_AM_STUB_CLASS = "android.app.IActivityManager\$Stub"
     private const val FALLBACK_AM_SERVICE_CLASS = "com.android.server.am.ActivityManagerService"
     private const val AON_HAL_DESCRIPTOR = "vendor.xiaomi.hardware.aon.IAlwaysOn"
+    private val AON_HAL_DIRECT_INSTANCES = listOf(
+        "vendor.xiaomi.hardware.aon.IAlwaysOn/miaonservicehal",
+        "vendor.xiaomi.hardware.aon.IAlwaysOn/default",
+    )
+    private val AON_FACE_SYSTEM_PROPS = listOf(
+        "ro.miui.support.aon.facev2",
+        "ro.miui.support.aon.face",
+    )
+    private val NATIVE_HEADS_UP_AON_FEATURE_KEYS = listOf(
+        "support_multiple_faces_aon",
+        "support_owner_faces_aon",
+    )
     private const val AON_SERVICE_PACKAGE = "com.xiaomi.aon"
 
     private val ALLOWED_CLIENT_PACKAGES = setOf(
@@ -474,7 +531,10 @@ object SystemServerHooks : ScopeHookHandler {
 
         val identity = Binder.clearCallingIdentity()
         return try {
-            val declaredHal = queryDeclaredAonHalInstances()
+            val (declaredHal, halErr) = queryDeclaredAonHalInstances()
+            val directHal = probeDirectAonHalService()
+            val aonFaceProp = probeAonFaceSystemProperty()
+            val nativeFeature = probeNativeHeadsUpAonFeature()
             val ctx = resolveContext(serviceObj)
             val hasAonPackage = if (ctx != null) {
                 runCatching {
@@ -483,18 +543,23 @@ object SystemServerHooks : ScopeHookHandler {
             } else {
                 false
             }
-            val resolved = if (hasAonPackage && (declaredHal?.isNotEmpty() == true)) {
-                AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT
-            } else {
-                AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT
-            }
+            val resolved = HardwareAonProbePolicy.resolveHardwareAonState(
+                hasAonPackage = hasAonPackage,
+                declaredHalCount = declaredHal?.size,
+                directHalPresent = directHal,
+                aonFacePropSupported = aonFaceProp,
+                nativeHeadsUpAonFeatureEnabled = nativeFeature,
+            )
             hardwareAonState = resolved
 
             if (!loggedHardwareProbe) {
                 loggedHardwareProbe = true
+                val errSuffix = halErr?.let { " halErr=$it" } ?: ""
                 ModuleLog.i(
                     "[system_server] Hardware AON probe: model=${Build.MODEL} " +
-                        "declaredHal=${declaredHal?.size ?: -1} aonPkg=$hasAonPackage state=$resolved"
+                        "declaredHal=${declaredHal?.size ?: -1} directHal=$directHal " +
+                        "aonProp=$aonFaceProp nativeFeat=$nativeFeature " +
+                        "aonPkg=$hasAonPackage state=$resolved$errSuffix"
                 )
             }
             resolved
@@ -504,14 +569,75 @@ object SystemServerHooks : ScopeHookHandler {
     }
 
     @SuppressLint("BlockedPrivateApi", "PrivateApi")
-    private fun queryDeclaredAonHalInstances(): Array<String>? {
-        return runCatching {
+    private fun queryDeclaredAonHalInstances(): Pair<Array<String>?, String?> {
+        return try {
             val smClass = Class.forName("android.os.ServiceManager")
             val method = smClass.getDeclaredMethod("getDeclaredInstances", String::class.java).apply {
                 isAccessible = true
             }
             @Suppress("UNCHECKED_CAST")
-            (method.invoke(null, AON_HAL_DESCRIPTOR) as? Array<String>) ?: emptyArray()
+            val result = (method.invoke(null, AON_HAL_DESCRIPTOR) as? Array<String>) ?: emptyArray()
+            result to null
+        } catch (tr: Throwable) {
+            val cause = tr.cause ?: tr
+            null to "${cause.javaClass.simpleName}:${cause.message ?: ""}"
+        }
+    }
+
+    @SuppressLint("BlockedPrivateApi", "PrivateApi")
+    private fun probeDirectAonHalService(): Boolean {
+        return runCatching {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val isDeclaredMethod = runCatching {
+                smClass.getDeclaredMethod("isDeclared", String::class.java).apply { isAccessible = true }
+            }.getOrNull()
+            val checkServiceMethod = runCatching {
+                smClass.getDeclaredMethod("checkService", String::class.java).apply { isAccessible = true }
+            }.getOrNull()
+
+            for (instanceName in AON_HAL_DIRECT_INSTANCES) {
+                if (isDeclaredMethod != null) {
+                    val declared = runCatching {
+                        isDeclaredMethod.invoke(null, instanceName) as? Boolean
+                    }.getOrNull()
+                    if (declared == true) return@runCatching true
+                }
+                if (checkServiceMethod != null) {
+                    val binder = runCatching {
+                        checkServiceMethod.invoke(null, instanceName)
+                    }.getOrNull()
+                    if (binder != null) return@runCatching true
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun probeAonFaceSystemProperty(): Boolean {
+        return runCatching {
+            val spClass = Class.forName("android.os.SystemProperties")
+            val getMethod = spClass.getMethod("get", String::class.java, String::class.java)
+            AON_FACE_SYSTEM_PROPS.any { prop ->
+                val raw = (getMethod.invoke(null, prop, "") as? String)?.trim().orEmpty()
+                raw == "1" || raw.equals("true", ignoreCase = true)
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Reads stock unhooked HyperOS device feature flags inside `system_server` (where our
+     * `FeatureFlagHooks` is never installed) to check whether the device natively enables
+     * heads-up AON privacy notifications (`support_multiple_faces_aon` or `support_owner_faces_aon`).
+     */
+    @SuppressLint("PrivateApi")
+    private fun probeNativeHeadsUpAonFeature(): Boolean? {
+        return runCatching {
+            val fpClass = Class.forName("miui.util.FeatureParser")
+            val getBool = fpClass.getMethod("getBoolean", String::class.java, Boolean::class.javaPrimitiveType)
+            NATIVE_HEADS_UP_AON_FEATURE_KEYS.any { key ->
+                (getBool.invoke(null, key, false) as? Boolean) == true
+            }
         }.getOrNull()
     }
 }

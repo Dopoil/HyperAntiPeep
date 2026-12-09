@@ -71,6 +71,7 @@ class AntiPeepEngineTest {
     }
 
     private class FakeFaceBackend : FaceAuthBackend {
+        override var isTeeSecureCamera: Boolean = false
         var interactive: Boolean = true
         val enrolledUsers = mutableSetOf(0)
         var xspaceFallsBackToOwner: Boolean = true
@@ -315,7 +316,7 @@ class AntiPeepEngineTest {
     }
 
     @Test
-    fun multiFaceCameraBusyRetriesOnceThenCoolsDown() {
+    fun multiFaceCameraBusyRetriesUpToMaxThenCoolsDown() {
         val scheduler = FakeScheduler()
         val backend = FakeFaceBackend()
         val probe = FakeMultiFaceProbe()
@@ -334,25 +335,64 @@ class AntiPeepEngineTest {
         scheduler.advanceBy(AntiPeepProtocol.MULTI_FACE_RELEASE_GAP_MS)
         assertEquals(1, probe.probes.size)
 
-        // First busy error -> single retry after 70ms
-        probe.latest.onResult(MultiFaceResult.Unavailable("camera_in_use", isRetryableBusy = true))
-        scheduler.drainNow()
-        assertEquals(0, cb.verdicts.size)
-        scheduler.advanceBy(AntiPeepProtocol.MULTI_FACE_CAMERA_BUSY_RETRY_DELAY_MS)
-        assertEquals(2, probe.probes.size)
+        // Up to MULTI_FACE_MAX_BUSY_RETRIES (3) busy errors retry without falling back
+        repeat(AntiPeepProtocol.MULTI_FACE_MAX_BUSY_RETRIES) { idx ->
+            probe.latest.onResult(MultiFaceResult.Unavailable("camera_in_use", isRetryableBusy = true))
+            scheduler.drainNow()
+            assertEquals(0, cb.verdicts.size)
+            scheduler.advanceBy(AntiPeepProtocol.MULTI_FACE_CAMERA_BUSY_RETRY_DELAY_MS)
+            assertEquals(idx + 2, probe.probes.size)
+        }
 
-        // Second busy error -> graceful fallback to 2D owner verdict + 10s cooldown
+        // Next busy error exceeds max retries -> graceful fallback to 2D owner verdict + 10s cooldown
         probe.latest.onResult(MultiFaceResult.Unavailable("camera_in_use", isRetryableBusy = true))
         scheduler.drainNow()
         assertEquals(1, cb.verdicts.size)
         assertEquals(AntiPeepProtocol.VERDICT_OWNER_ALONE, cb.verdicts.last().verdict)
 
         // Next recheck inside cooldown skips Camera2 probe
+        val probeCountBeforeCooldown = probe.probes.size
         scheduler.advanceBy(600)
         assertEquals(2, backend.attempts.size)
         backend.latest.listener.onSucceeded()
         scheduler.advanceBy(200)
-        assertEquals(2, probe.probes.size)
+        assertEquals(probeCountBeforeCooldown, probe.probes.size)
+    }
+
+    @Test
+    fun multiFaceProbeUsesTeeReleaseGapAndRecoversOnThirdBusyRetry() {
+        val scheduler = FakeScheduler()
+        val backend = FakeFaceBackend().apply { isTeeSecureCamera = true }
+        val probe = FakeMultiFaceProbe()
+        val config = ConfigSnapshot(
+            multiFaceEnabled = true,
+            multiFaceStrategy = MultiFaceStrategy.STRICT,
+        )
+        val engine = AntiPeepEngine(backend, scheduler, { config }, silentLogger, probe)
+        val cb = RecordingCallback()
+
+        engine.startSession(Any(), cb, 0, TargetScope.SYSTEM_UI.packageName)
+        scheduler.drainNow()
+        backend.latest.listener.onSucceeded()
+        scheduler.drainNow()
+
+        // TEE secure camera waits MULTI_FACE_TEE_RELEASE_GAP_MS (320ms), not 100ms
+        scheduler.advanceBy(AntiPeepProtocol.MULTI_FACE_TEE_RELEASE_GAP_MS - 1L)
+        assertEquals(0, probe.probes.size)
+        scheduler.advanceBy(1L)
+        assertEquals(1, probe.probes.size)
+
+        // Busy twice, then succeeds on 3rd attempt and detects peeper
+        repeat(2) { idx ->
+            probe.latest.onResult(MultiFaceResult.Unavailable("camera_device_error_1", isRetryableBusy = true))
+            scheduler.drainNow()
+            scheduler.advanceBy(AntiPeepProtocol.MULTI_FACE_CAMERA_BUSY_RETRY_DELAY_MS)
+            assertEquals(idx + 2, probe.probes.size)
+        }
+        probe.latest.onResult(MultiFaceResult.MultiFaceDetected(2))
+        scheduler.drainNow()
+        assertEquals(AntiPeepProtocol.VERDICT_MULTI_FACE, cb.verdicts.last().verdict)
+        assertEquals(2, cb.verdicts.last().faceCount)
     }
 
     @Test
@@ -522,5 +562,154 @@ class AntiPeepEngineTest {
         backend.latest.listener.onSucceeded()
         scheduler.drainNow()
         assertEquals(AntiPeepProtocol.VERDICT_OWNER_ALONE, cb.verdicts.last().verdict)
+    }
+
+    @Test
+    fun watchdogSelfCancelEnforcesTeardownCooldownFloorBeforeRetry() {
+        val scheduler = FakeScheduler()
+        val backend = FakeFaceBackend()
+        val config = ConfigSnapshot(
+            initialTimeoutMs = 2500,
+            backoffMaxMs = 400, // even below SELF_CANCEL_RETRY_FLOOR_MS, hardware teardown floor must hold
+            multiFaceEnabled = false,
+        )
+        val engine = AntiPeepEngine(backend, scheduler, { config }, silentLogger)
+        val cb = RecordingCallback()
+
+        engine.startSession(Any(), cb, 0, TargetScope.SYSTEM_UI.packageName)
+        scheduler.drainNow()
+        assertEquals(1, backend.attempts.size)
+
+        // Watchdog fires at +2500ms -> cancels attempt #1 and reports VERDICT_NOT_OWNER (stays hidden)
+        scheduler.advanceBy(2500L)
+        assertTrue(backend.attempts[0].canceled)
+        assertEquals(AntiPeepProtocol.VERDICT_NOT_OWNER, cb.verdicts.last().verdict)
+        assertTrue(cb.errors.isEmpty())
+
+        // At +150ms (old buggy retry timing) and +449ms, attempt #2 must NOT have started yet
+        scheduler.advanceBy(AntiPeepProtocol.SELF_CANCEL_RETRY_FLOOR_MS - 1L)
+        assertEquals(1, backend.attempts.size)
+
+        // At +450ms, attempt #2 starts cleanly after TEE secure camera disconnect finishes
+        scheduler.advanceBy(1L)
+        assertEquals(2, backend.attempts.size)
+        backend.latest.listener.onSucceeded()
+        scheduler.drainNow()
+        assertEquals(AntiPeepProtocol.VERDICT_OWNER_ALONE, cb.verdicts.last().verdict)
+    }
+
+    @Test
+    fun rapidSessionCancelAndRestartRespectsRemainingTeardownCooldown() {
+        val scheduler = FakeScheduler()
+        val backend = FakeFaceBackend()
+        val config = ConfigSnapshot(multiFaceEnabled = false)
+        val engine = AntiPeepEngine(backend, scheduler, { config }, silentLogger)
+
+        val token1 = Any()
+        val cb1 = RecordingCallback()
+        engine.startSession(token1, cb1, 0, TargetScope.SYSTEM_UI.packageName)
+        scheduler.drainNow()
+        assertEquals(1, backend.attempts.size)
+
+        // Banner #1 dismissed while attempt #1 is still in-flight -> cancels attempt #1
+        scheduler.advanceBy(500L)
+        engine.cancelSession(token1, "dismissed")
+        scheduler.drainNow()
+        assertTrue(backend.attempts[0].canceled)
+
+        // Banner #2 arrives only 100ms later -> must defer remaining 350ms before opening camera again
+        scheduler.advanceBy(100L)
+        val cb2 = RecordingCallback()
+        engine.startSession(Any(), cb2, 0, TargetScope.SYSTEM_UI.packageName)
+        scheduler.drainNow()
+        assertEquals(1, backend.attempts.size)
+
+        scheduler.advanceBy(AntiPeepProtocol.SELF_CANCEL_RETRY_FLOOR_MS - 101L)
+        assertEquals(1, backend.attempts.size)
+
+        scheduler.advanceBy(1L)
+        assertEquals(2, backend.attempts.size)
+    }
+
+    @Test
+    fun transientHwUnavailableRetriesWithoutFailOpenThenRecoversOrEscalates() {
+        val scheduler = FakeScheduler()
+        val backend = FakeFaceBackend()
+        val config = ConfigSnapshot(multiFaceEnabled = false)
+        val engine = AntiPeepEngine(backend, scheduler, { config }, silentLogger)
+        val cb = RecordingCallback()
+
+        engine.startSession(Any(), cb, 0, TargetScope.SYSTEM_UI.packageName)
+        scheduler.drainNow()
+        assertEquals(1, backend.attempts.size)
+
+        // 3 consecutive FACE_ERROR_HW_UNAVAILABLE (1) -> retry with backoff, NO error/fail-open emitted
+        repeat(AntiPeepProtocol.MAX_TRANSIENT_HW_UNAVAILABLE) { idx ->
+            val expectedDelay = AntiPeepProtocol.computeHwUnavailableRetryDelayMs(idx + 1)
+            backend.latest.listener.onError(AntiPeepProtocol.FACE_ERROR_HW_UNAVAILABLE, "camera mutex busy")
+            scheduler.drainNow()
+            assertTrue("Must not fail-open on transient attempt ${idx + 1}", cb.errors.isEmpty())
+            assertTrue("Must remain hidden with no reveal verdict", cb.verdicts.isEmpty())
+            scheduler.advanceBy(expectedDelay - 1L)
+            assertEquals(idx + 1, backend.attempts.size)
+            scheduler.advanceBy(1L)
+            assertEquals(idx + 2, backend.attempts.size)
+        }
+
+        // Recovery on 4th attempt clears transient counter and reveals normally
+        backend.latest.listener.onSucceeded()
+        scheduler.drainNow()
+        assertEquals(AntiPeepProtocol.VERDICT_OWNER_ALONE, cb.verdicts.last().verdict)
+        assertTrue(cb.errors.isEmpty())
+
+        // Now simulate persistent hardware failure on the next scheduled recheck:
+        // 3 transient error=1 retries + 4th error=1 escalates to ERROR_HW_UNAVAILABLE
+        scheduler.advanceBy(config.recheckIntervalMs.toLong())
+        assertEquals(5, backend.attempts.size)
+        repeat(AntiPeepProtocol.MAX_TRANSIENT_HW_UNAVAILABLE) { idx ->
+            backend.latest.listener.onError(AntiPeepProtocol.FACE_ERROR_HW_UNAVAILABLE, "still dead")
+            scheduler.drainNow()
+            assertTrue(cb.errors.isEmpty())
+            scheduler.advanceBy(AntiPeepProtocol.computeHwUnavailableRetryDelayMs(idx + 1))
+        }
+        assertEquals(8, backend.attempts.size)
+        backend.latest.listener.onError(AntiPeepProtocol.FACE_ERROR_HW_UNAVAILABLE, "permanently dead")
+        scheduler.drainNow()
+        assertEquals(listOf(AntiPeepProtocol.ERROR_HW_UNAVAILABLE), cb.errors)
+        assertTrue(cb.unlinked)
+    }
+
+    @Test
+    fun teeSecureCameraEnforcesRecheckFloorWhileNonTeeKeepsLowInterval() {
+        val scheduler = FakeScheduler()
+        val backend = FakeFaceBackend().apply { isTeeSecureCamera = true }
+        val fastConfig = ConfigSnapshot(
+            recheckIntervalMs = 200,
+            multiFaceEnabled = false,
+        )
+        val teeEngine = AntiPeepEngine(backend, scheduler, { fastConfig }, silentLogger)
+        val cbTee = RecordingCallback()
+
+        teeEngine.startSession(Any(), cbTee, 0, TargetScope.SYSTEM_UI.packageName)
+        scheduler.drainNow()
+        backend.latest.listener.onSucceeded()
+        scheduler.drainNow()
+
+        // On TEE, 200ms slider is floored to TEE_SUCCESS_RECHECK_FLOOR_MS (400ms)
+        scheduler.advanceBy(AntiPeepProtocol.TEE_SUCCESS_RECHECK_FLOOR_MS - 1L)
+        assertEquals(1, backend.attempts.size)
+        scheduler.advanceBy(1L)
+        assertEquals(2, backend.attempts.size)
+
+        // On non-TEE (e.g. Xiaomi 12S), 200ms interval is preserved untouched
+        val nonTeeScheduler = FakeScheduler()
+        val nonTeeBackend = FakeFaceBackend().apply { isTeeSecureCamera = false }
+        val nonTeeEngine = AntiPeepEngine(nonTeeBackend, nonTeeScheduler, { fastConfig }, silentLogger)
+        nonTeeEngine.startSession(Any(), RecordingCallback(), 0, TargetScope.SYSTEM_UI.packageName)
+        nonTeeScheduler.drainNow()
+        nonTeeBackend.latest.listener.onSucceeded()
+        nonTeeScheduler.drainNow()
+        nonTeeScheduler.advanceBy(200L)
+        assertEquals(2, nonTeeBackend.attempts.size)
     }
 }

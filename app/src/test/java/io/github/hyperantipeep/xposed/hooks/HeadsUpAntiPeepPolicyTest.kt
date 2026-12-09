@@ -79,6 +79,11 @@ class HeadsUpAntiPeepPolicyTest {
             BackendDecision.USE_CUSTOM_ENGINE,
             HeadsUpAntiPeepPolicy.resolveBackend(force2d, AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT),
         )
+        // Default configuration uses unified 2D face engine even on native-AON flagships
+        assertEquals(
+            BackendDecision.USE_CUSTOM_ENGINE,
+            HeadsUpAntiPeepPolicy.resolveBackend(ConfigSnapshot(), AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT),
+        )
 
         val nativeOnly = ConfigSnapshot(backendMode = DetectionBackendMode.NATIVE_AON_ONLY)
         assertEquals(
@@ -162,5 +167,25 @@ class HeadsUpAntiPeepPolicyTest {
         val revealVal = revealPayload[HeadsUpAntiPeepPolicy.AON_RESULT_FACE_COUNT_INDEX]
         assertFalse(revealVal > 1)
         assertEquals(1, revealVal)
+    }
+
+    private object FakeMiuiConfigs {
+        @JvmField
+        val ALREADY_TRUE_FINAL: Boolean = true
+
+        @JvmField
+        var MUTABLE_FLAG: Boolean = false
+    }
+
+    @Test
+    fun syncBooleanFieldSkipsWriteWhenStaticFinalAlreadyMatchesTarget() {
+        val finalField = FakeMiuiConfigs::class.java.getDeclaredField("ALREADY_TRUE_FINAL")
+        assertTrue(FeatureFlagHooks.syncBooleanField(finalField, true))
+
+        val mutableField = FakeMiuiConfigs::class.java.getDeclaredField("MUTABLE_FLAG")
+        assertTrue(FeatureFlagHooks.syncBooleanField(mutableField, true))
+        assertTrue(FakeMiuiConfigs.MUTABLE_FLAG)
+        assertTrue(FeatureFlagHooks.syncBooleanField(mutableField, false))
+        assertFalse(FakeMiuiConfigs.MUTABLE_FLAG)
     }
 }

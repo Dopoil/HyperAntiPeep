@@ -72,6 +72,24 @@ class AntiPeepConfigTest {
         assertTrue(TargetScope.INCALL_UI.matches("com.android.incallui"))
     }
 
+    @Test
+    fun backendModeDefaultsToForce2dFaceWhilePreservingAllWireValues() {
+        val emptyPrefs = InMemorySharedPreferences()
+        assertEquals(DetectionBackendMode.FORCE_2D_FACE, ConfigSnapshot().backendMode)
+        assertEquals(DetectionBackendMode.FORCE_2D_FACE, AntiPeepConfig.from(emptyPrefs).backendMode)
+        assertEquals(DetectionBackendMode.FORCE_2D_FACE, AntiPeepConfig.from(null).backendMode)
+        assertEquals(DetectionBackendMode.FORCE_2D_FACE, DetectionBackendMode.fromWire(null))
+        assertEquals(DetectionBackendMode.FORCE_2D_FACE, DetectionBackendMode.fromWire("unknown"))
+
+        // Existing saved wire values remain fully compatible across upgrades
+        assertEquals(DetectionBackendMode.AUTO, DetectionBackendMode.fromWire("auto"))
+        assertEquals(DetectionBackendMode.FORCE_2D_FACE, DetectionBackendMode.fromWire("force_2d"))
+        assertEquals(DetectionBackendMode.NATIVE_AON_ONLY, DetectionBackendMode.fromWire("native_only"))
+
+        emptyPrefs.edit().putString(AntiPeepConfig.KEY_BACKEND_MODE, "auto").apply()
+        assertEquals(DetectionBackendMode.AUTO, AntiPeepConfig.from(emptyPrefs).backendMode)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val map = linkedMapOf<String, Any?>()
 

@@ -918,7 +918,9 @@ class Camera2MultiFaceProbe(
             }
 
             override fun onError(camera: CameraDevice, error: Int) {
-                finish(MultiFaceResult.Unavailable("camera_device_error_$error"))
+                val isBusy = error == CameraDevice.StateCallback.ERROR_CAMERA_IN_USE ||
+                    error == CameraDevice.StateCallback.ERROR_MAX_CAMERAS_IN_USE
+                finish(MultiFaceResult.Unavailable("camera_device_error_$error", isRetryableBusy = isBusy))
             }
         }
 

@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.hardware.face.FaceManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FaceAuthBackendTest {
@@ -82,6 +84,20 @@ class FaceAuthBackendTest {
         assertNotNull(os3)
         assertSame(ctx, os3!!.context)
         assertNull(os3.service)
+    }
+
+    @Test
+    fun detectsTeeSecureCameraFlagAcrossOs3AndOs4ManagerShapes() {
+        val ctx = ContextWrapper(null)
+        val stdFaceMgr = FaceManager()
+        val tee = FakeOs4TeeMiuiFaceManager(ctx, stdFaceMgr)
+        val nonTee = FakeOs4NonTeeMiuiFaceManager(ctx, null)
+        val os3 = FakeOs3MiuiFaceManager(ctx, null)
+
+        assertTrue(MiuiFaceAuthBackend.detectTeeSecureCamera(tee))
+        assertFalse(MiuiFaceAuthBackend.detectTeeSecureCamera(nonTee))
+        assertFalse(MiuiFaceAuthBackend.detectTeeSecureCamera(os3))
+        assertFalse(MiuiFaceAuthBackend.detectTeeSecureCamera(null))
     }
 
     @Test

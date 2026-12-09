@@ -84,9 +84,33 @@ object AntiPeepProtocol {
     const val MAX_EXTERNAL_PREEMPTIONS = 3
     const val MIN_PREEMPT_COOLDOWN_MS = 1500L
 
+    /**
+     * Minimum cooldown after actively canceling an in-flight face attempt (watchdog timeout or
+     * rapid session switch). Covers asynchronous TEE secure camera disconnect (~250-333ms on
+     * SM8750 / HyperOS 4 `mifaced`) so the next attempt does not collide with `miface-camera` mutex.
+     */
+    const val SELF_CANCEL_RETRY_FLOOR_MS = 450L
+
+    /**
+     * Minimum recheck interval after a successful TEE secure camera auth so aggressive user tuning
+     * (e.g. 200ms slider or 350ms FAST preset) does not collide with asynchronous disconnect.
+     */
+    const val TEE_SUCCESS_RECHECK_FLOOR_MS = 400L
+
+    /**
+     * Maximum consecutive transient `FACE_ERROR_HW_UNAVAILABLE (1)` retries before escalating to
+     * fatal `ERROR_HW_UNAVAILABLE` fail-open.
+     */
+    const val MAX_TRANSIENT_HW_UNAVAILABLE = 3
+
     // Time-sliced Camera2 hybrid multi-face probe timing constants
     const val MULTI_FACE_RELEASE_GAP_MS = 100L
-    const val MULTI_FACE_CAMERA_BUSY_RETRY_DELAY_MS = 85L
+
+    /** Initial gap before Camera2 multi-face probe on TEE secure camera devices (~250-320ms disconnect). */
+    const val MULTI_FACE_TEE_RELEASE_GAP_MS = 320L
+
+    const val MULTI_FACE_CAMERA_BUSY_RETRY_DELAY_MS = 100L
+    const val MULTI_FACE_MAX_BUSY_RETRIES = 3
     const val MULTI_FACE_RECENT_PEEPER_WINDOW_MS = 3_000L
     const val MULTI_FACE_BUSY_COOLDOWN_MS = 10_000L
     const val MULTI_FACE_PERMISSION_COOLDOWN_MS = 60_000L
@@ -120,9 +144,20 @@ object AntiPeepProtocol {
             errorCode == MIUI_FACE_ERROR_SERVICE_BUSY
     }
 
+    fun isTransientHwUnavailableError(errorCode: Int): Boolean {
+        return errorCode == FACE_ERROR_HW_UNAVAILABLE
+    }
+
+    fun computeHwUnavailableRetryDelayMs(consecutiveCount: Int): Long {
+        return when {
+            consecutiveCount <= 1 -> 450L
+            consecutiveCount == 2 -> 700L
+            else -> 1_000L
+        }
+    }
+
     fun isFatalFaceError(errorCode: Int): Boolean {
         return when (errorCode) {
-            FACE_ERROR_HW_UNAVAILABLE,
             FACE_ERROR_LOCKOUT,
             FACE_ERROR_LOCKOUT_PERMANENT,
             FACE_ERROR_NOT_ENROLLED,

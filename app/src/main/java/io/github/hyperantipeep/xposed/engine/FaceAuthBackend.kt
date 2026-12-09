@@ -23,6 +23,7 @@ interface FaceAuthListener {
 }
 
 interface FaceAuthBackend {
+    val isTeeSecureCamera: Boolean get() = false
     fun hasEnrolledFaces(userId: Int): Boolean
     fun resolveEffectiveUserId(requestedUserId: Int): Int
     fun isInteractive(): Boolean
@@ -60,7 +61,7 @@ class MiuiFaceAuthBackend(
 ) : FaceAuthBackend {
 
     private sealed class ResolvedManager {
-        data class Miui(val manager: BaseMiuiFaceManager) : ResolvedManager()
+        data class Miui(val manager: BaseMiuiFaceManager, val isTee: Boolean) : ResolvedManager()
         data class Standard(val manager: FaceManager) : ResolvedManager()
     }
 
@@ -69,6 +70,13 @@ class MiuiFaceAuthBackend(
 
     @Volatile
     private var cachedPowerManager: PowerManager? = null
+
+    override val isTeeSecureCamera: Boolean
+        get() = when (val mgr = cachedManager) {
+            is ResolvedManager.Miui -> mgr.isTee
+            is ResolvedManager.Standard -> true
+            null -> false
+        }
 
     private inline fun <T> withSystemIdentity(block: () -> T): T {
         val token = Binder.clearCallingIdentity()
@@ -86,17 +94,19 @@ class MiuiFaceAuthBackend(
             // never collide with SystemUI's shared ContextImpl singleton used for lockscreen unlock.
             val directMiui = instantiateMiuiFaceManagerDirectly()
             if (directMiui != null) {
-                ModuleLog.i("Resolved dedicated HyperOS MiuiFaceManager instance")
-                return@runCatching ResolvedManager.Miui(directMiui)
+                val isTee = detectTeeSecureCamera(directMiui)
+                ModuleLog.i("Resolved dedicated HyperOS MiuiFaceManager instance (tee=$isTee)")
+                return@runCatching ResolvedManager.Miui(directMiui, isTee)
             }
             val miuiSvc = context.getSystemService(MIUI_FACE_SERVICE) as? BaseMiuiFaceManager
             if (miuiSvc != null) {
-                ModuleLog.i("Resolved HyperOS face service via Context.getSystemService(\"$MIUI_FACE_SERVICE\")")
-                return@runCatching ResolvedManager.Miui(miuiSvc)
+                val isTee = detectTeeSecureCamera(miuiSvc)
+                ModuleLog.i("Resolved HyperOS face service via Context.getSystemService(\"$MIUI_FACE_SERVICE\") (tee=$isTee)")
+                return@runCatching ResolvedManager.Miui(miuiSvc, isTee)
             }
             val stdSvc = context.getSystemService(STD_FACE_SERVICE) as? FaceManager
             if (stdSvc != null) {
-                ModuleLog.i("Resolved standard FaceManager via Context.getSystemService(\"$STD_FACE_SERVICE\")")
+                ModuleLog.i("Resolved standard FaceManager via Context.getSystemService(\"$STD_FACE_SERVICE\") (tee=true)")
                 return@runCatching ResolvedManager.Standard(stdSvc)
             }
             null
@@ -307,6 +317,14 @@ class MiuiFaceAuthBackend(
     companion object {
         private const val MIUI_FACE_SERVICE = "miui_face"
         private const val STD_FACE_SERVICE = "face"
+
+        internal fun detectTeeSecureCamera(managerObj: Any?): Boolean {
+            if (managerObj == null) return false
+            val direct = HookRegistry.getFieldValue(managerObj, "isSupportTee") as? Boolean
+            if (direct != null) return direct
+            val prefixed = HookRegistry.getFieldValue(managerObj, "mIsSupportTee") as? Boolean
+            return prefixed ?: false
+        }
 
         internal fun createDedicatedMiuiFaceManager(
             clazz: Class<*>,

@@ -102,6 +102,8 @@ class AntiPeepEngine(
     private var timeoutTask: ScheduledTask? = null
     private var consecutiveFailures: Int = 0
     private var consecutivePreemptions: Int = 0
+    private var consecutiveHwUnavailable: Int = 0
+    private var lastAttemptCanceledAtMs: Long = 0L
     private var lastGlobalSuccessUserId: Int = -1
     private var lastGlobalSuccessAtMs: Long = 0L
     private var lastAttemptUserId: Int = -1
@@ -111,7 +113,7 @@ class AntiPeepEngine(
     private var activeMultiFaceHandle: CancelHandle? = null
     private var activeMultiFaceProbeId: Long = -1L
     private var activeMultiFaceUserId: Int = -1
-    private var activeMultiFaceRetried: Boolean = false
+    private var activeMultiFaceBusyRetries: Int = 0
     private var multiFaceCooldownUntilMs: Long = 0L
     private var lastMultiFaceDetectedAtMs: Long = 0L
 
@@ -236,14 +238,16 @@ class AntiPeepEngine(
         if (!isCycleInFlight()) {
             cancelPollTimer()
             consecutivePreemptions = 0
-            startNextAttempt()
+            consecutiveHwUnavailable = 0
+            launchAttemptOrDeferForTeardown()
         } else {
             val current = activeAttempt
             if (current != null && current.userId != effectiveUserId && sessions.size == 1) {
                 cancelActiveAttempt()
                 cancelPollTimer()
                 consecutivePreemptions = 0
-                startNextAttempt()
+                consecutiveHwUnavailable = 0
+                launchAttemptOrDeferForTeardown()
             }
         }
     }
@@ -264,14 +268,14 @@ class AntiPeepEngine(
         ) {
             cancelActiveAttempt()
             cancelPollTimer()
-            startNextAttempt()
+            launchAttemptOrDeferForTeardown()
         } else if (isMultiFaceInFlight() &&
             activeMultiFaceUserId == removed.effectiveUserId &&
             sessions.values.none { it.effectiveUserId == activeMultiFaceUserId }
         ) {
             cancelMultiFaceStage()
             cancelPollTimer()
-            startNextAttempt()
+            launchAttemptOrDeferForTeardown()
         }
     }
 
@@ -369,6 +373,7 @@ class AntiPeepEngine(
         if (attempt.id != attemptId) return
         activeAttempt = null
         cancelTimeoutTimer()
+        consecutiveHwUnavailable = 0
 
         if (sessions.isEmpty()) {
             stopIfIdle()
@@ -408,12 +413,17 @@ class AntiPeepEngine(
         val probeId = ++nextAttemptId
         activeMultiFaceProbeId = probeId
         activeMultiFaceUserId = attempt.userId
-        activeMultiFaceRetried = false
+        activeMultiFaceBusyRetries = 0
+        val releaseGapMs = if (backend.isTeeSecureCamera) {
+            AntiPeepProtocol.MULTI_FACE_TEE_RELEASE_GAP_MS
+        } else {
+            AntiPeepProtocol.MULTI_FACE_RELEASE_GAP_MS
+        }
         scheduleMultiFaceProbeLaunch(
             probeId = probeId,
             userId = attempt.userId,
             probe = probe,
-            delayMs = AntiPeepProtocol.MULTI_FACE_RELEASE_GAP_MS,
+            delayMs = releaseGapMs,
         )
     }
 
@@ -438,7 +448,7 @@ class AntiPeepEngine(
             if (!configProvider().multiFaceEnabled) {
                 activeMultiFaceProbeId = -1L
                 activeMultiFaceUserId = -1
-                activeMultiFaceRetried = false
+                activeMultiFaceBusyRetries = 0
                 completeOwnerVerified(userId, faceCount = 1)
                 return@postDelayed
             }
@@ -452,6 +462,7 @@ class AntiPeepEngine(
     private fun deliverOptimisticVerified(userId: Int, now: Long) {
         consecutiveFailures = 0
         consecutivePreemptions = 0
+        consecutiveHwUnavailable = 0
         lastGlobalSuccessUserId = userId
         lastGlobalSuccessAtMs = now
 
@@ -475,6 +486,7 @@ class AntiPeepEngine(
     private fun deliverMultiFaceHidden(userId: Int, faceCount: Int) {
         consecutiveFailures = 0
         consecutivePreemptions = 0
+        consecutiveHwUnavailable = 0
         lastGlobalSuccessAtMs = 0L
 
         val deadTokens = mutableListOf<Any>()
@@ -499,25 +511,29 @@ class AntiPeepEngine(
         if (sessions.isEmpty()) {
             activeMultiFaceProbeId = -1L
             activeMultiFaceUserId = -1
-            activeMultiFaceRetried = false
+            activeMultiFaceBusyRetries = 0
             stopIfIdle()
             return
         }
         if (!backend.isInteractive()) {
             activeMultiFaceProbeId = -1L
             activeMultiFaceUserId = -1
-            activeMultiFaceRetried = false
+            activeMultiFaceBusyRetries = 0
             abortAllSessionsWithError(AntiPeepProtocol.ERROR_CANCELED)
             return
         }
 
-        if (result is MultiFaceResult.Unavailable && result.isRetryableBusy && !activeMultiFaceRetried) {
+        if (result is MultiFaceResult.Unavailable &&
+            result.isRetryableBusy &&
+            activeMultiFaceBusyRetries < AntiPeepProtocol.MULTI_FACE_MAX_BUSY_RETRIES
+        ) {
             val cfg = configProvider()
             val probe = multiFaceProbe
             if (cfg.multiFaceEnabled && probe != null) {
-                activeMultiFaceRetried = true
+                activeMultiFaceBusyRetries++
                 logger.d(
-                    "Multi-face probe camera busy (${result.reason}); retrying once after " +
+                    "Multi-face probe camera busy (${result.reason}); retry " +
+                        "$activeMultiFaceBusyRetries/${AntiPeepProtocol.MULTI_FACE_MAX_BUSY_RETRIES} after " +
                         "${AntiPeepProtocol.MULTI_FACE_CAMERA_BUSY_RETRY_DELAY_MS}ms"
                 )
                 scheduleMultiFaceProbeLaunch(
@@ -532,7 +548,7 @@ class AntiPeepEngine(
 
         activeMultiFaceProbeId = -1L
         activeMultiFaceUserId = -1
-        activeMultiFaceRetried = false
+        activeMultiFaceBusyRetries = 0
 
         when (result) {
             is MultiFaceResult.MultiFaceDetected -> {
@@ -596,6 +612,7 @@ class AntiPeepEngine(
         lastMultiFaceDetectedAtMs = 0L
         consecutiveFailures = 0
         consecutivePreemptions = 0
+        consecutiveHwUnavailable = 0
         lastGlobalSuccessUserId = userId
         lastGlobalSuccessAtMs = now
 
@@ -624,7 +641,13 @@ class AntiPeepEngine(
             return
         }
 
-        scheduleNextPoll(nextPollDelayOverrideMs ?: cfg.recheckIntervalMs.toLong())
+        val baseDelayMs = nextPollDelayOverrideMs ?: cfg.recheckIntervalMs.toLong()
+        val effectiveDelayMs = if (backend.isTeeSecureCamera) {
+            maxOf(baseDelayMs, AntiPeepProtocol.TEE_SUCCESS_RECHECK_FLOOR_MS)
+        } else {
+            baseDelayMs
+        }
+        scheduleNextPoll(effectiveDelayMs)
     }
 
     private fun onAttemptFailed(attemptId: Long) {
@@ -632,6 +655,7 @@ class AntiPeepEngine(
         if (attempt.id != attemptId) return
         activeAttempt = null
         cancelTimeoutTimer()
+        consecutiveHwUnavailable = 0
         processNonFatalFailure(attempt.userId, reason = "face_not_matched")
     }
 
@@ -640,8 +664,10 @@ class AntiPeepEngine(
         if (attempt.id != attemptId) return
         attempt.isSelfCanceled = true
         attempt.cancelHandle?.cancel()
+        lastAttemptCanceledAtMs = scheduler.nowMs()
         activeAttempt = null
         cancelTimeoutTimer()
+        consecutiveHwUnavailable = 0
         processNonFatalFailure(attempt.userId, reason = "watchdog_timeout")
     }
 
@@ -663,7 +689,37 @@ class AntiPeepEngine(
 
         when {
             AntiPeepProtocol.isTimeoutError(errorCode) -> {
+                consecutiveHwUnavailable = 0
                 processNonFatalFailure(attempt.userId, reason = "hal_timeout")
+            }
+            AntiPeepProtocol.isTransientHwUnavailableError(errorCode) -> {
+                consecutiveHwUnavailable++
+                if (!backend.isInteractive()) {
+                    abortAllSessionsWithError(AntiPeepProtocol.ERROR_CANCELED)
+                } else if (consecutiveHwUnavailable <= AntiPeepProtocol.MAX_TRANSIENT_HW_UNAVAILABLE) {
+                    val retryMs = maxOf(
+                        AntiPeepProtocol.computeHwUnavailableRetryDelayMs(consecutiveHwUnavailable),
+                        remainingSelfCancelCooldownMs(),
+                    )
+                    logger.w(
+                        "Transient face error=$errorCode ($errString) " +
+                            "count=$consecutiveHwUnavailable/${AntiPeepProtocol.MAX_TRANSIENT_HW_UNAVAILABLE}; " +
+                            "retaining hide state and retrying in ${retryMs}ms"
+                    )
+                    scheduleNextPoll(retryMs)
+                } else {
+                    val engineErr = AntiPeepProtocol.mapFaceErrorToEngineError(errorCode)
+                    logger.w(
+                        "Persistent face error=$errorCode ($errString) after $consecutiveHwUnavailable attempts; " +
+                            "stopping sessions for userId=${attempt.userId} with engineError=$engineErr"
+                    )
+                    abortUserSessionsWithError(attempt.userId, engineErr)
+                    if (sessions.isNotEmpty()) {
+                        launchAttemptOrDeferForTeardown()
+                    } else {
+                        stopIfIdle()
+                    }
+                }
             }
             AntiPeepProtocol.isFatalFaceError(errorCode) -> {
                 val engineErr = AntiPeepProtocol.mapFaceErrorToEngineError(errorCode)
@@ -673,7 +729,7 @@ class AntiPeepEngine(
                 )
                 abortUserSessionsWithError(attempt.userId, engineErr)
                 if (sessions.isNotEmpty()) {
-                    startNextAttempt()
+                    launchAttemptOrDeferForTeardown()
                 } else {
                     stopIfIdle()
                 }
@@ -747,11 +803,16 @@ class AntiPeepEngine(
             return
         }
 
-        val retryDelayMs = AntiPeepProtocol.computeRetryDelayMs(
+        val baseRetryDelayMs = AntiPeepProtocol.computeRetryDelayMs(
             consecutiveFailures = consecutiveFailures,
             inGraceWindow = anyInGraceWindow,
             config = cfg,
         )
+        val retryDelayMs = if (reason == "watchdog_timeout") {
+            maxOf(baseRetryDelayMs, AntiPeepProtocol.SELF_CANCEL_RETRY_FLOOR_MS)
+        } else {
+            maxOf(baseRetryDelayMs, remainingSelfCancelCooldownMs())
+        }
         logger.d(
             "Non-fatal failure ($reason) count=$consecutiveFailures inGrace=$anyInGraceWindow " +
                 "nextRetry=${retryDelayMs}ms"
@@ -791,6 +852,22 @@ class AntiPeepEngine(
         return removed
     }
 
+    private fun remainingSelfCancelCooldownMs(): Long {
+        if (lastAttemptCanceledAtMs <= 0L) return 0L
+        val elapsed = (scheduler.nowMs() - lastAttemptCanceledAtMs).coerceAtLeast(0L)
+        return (AntiPeepProtocol.SELF_CANCEL_RETRY_FLOOR_MS - elapsed).coerceAtLeast(0L)
+    }
+
+    private fun launchAttemptOrDeferForTeardown() {
+        val remaining = remainingSelfCancelCooldownMs()
+        if (remaining > 0L) {
+            logger.d("Deferring face auth ${remaining}ms for camera teardown cooldown")
+            scheduleNextPoll(remaining)
+        } else {
+            startNextAttempt()
+        }
+    }
+
     private fun scheduleNextPoll(delayMs: Long) {
         cancelPollTimer()
         pollTask = scheduler.postDelayed(delayMs) {
@@ -802,6 +879,7 @@ class AntiPeepEngine(
         val current = activeAttempt ?: return
         current.isSelfCanceled = true
         current.cancelHandle?.cancel()
+        lastAttemptCanceledAtMs = scheduler.nowMs()
         activeAttempt = null
         cancelTimeoutTimer()
     }
@@ -813,7 +891,7 @@ class AntiPeepEngine(
         activeMultiFaceHandle = null
         activeMultiFaceProbeId = -1L
         activeMultiFaceUserId = -1
-        activeMultiFaceRetried = false
+        activeMultiFaceBusyRetries = 0
     }
 
     private fun cancelPollTimer() {
@@ -834,5 +912,6 @@ class AntiPeepEngine(
         cancelTimeoutTimer()
         consecutiveFailures = 0
         consecutivePreemptions = 0
+        consecutiveHwUnavailable = 0
     }
 }
