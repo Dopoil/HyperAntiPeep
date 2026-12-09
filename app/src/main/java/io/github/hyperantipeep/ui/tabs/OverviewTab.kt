@@ -52,6 +52,7 @@ import io.github.hyperantipeep.config.LockscreenRevealMode
 import io.github.hyperantipeep.config.MultiFaceStrategy
 import io.github.hyperantipeep.data.HyperOsDiagnostics
 import io.github.hyperantipeep.data.HyperOsEnvironmentSnapshot
+import io.github.hyperantipeep.data.LockscreenNotificationPolicy
 import io.github.hyperantipeep.service.XposedServiceState
 import io.github.hyperantipeep.ui.components.ActionPreferenceRow
 import io.github.hyperantipeep.ui.components.CardDivider
@@ -213,6 +214,18 @@ fun OverviewTab(
                                 icon = Icons.Rounded.WarningAmber,
                                 text = "检测到系统已启用「锁屏人脸解锁」：为避免争夺前置相机，系统原生人脸解锁运行期间本模块会自动避让。建议在安全设置中关闭人脸解锁或开启“解锁后停留在锁屏”。",
                                 isWarning = true,
+                            )
+                        } else if (envSnapshot.lockscreenNotificationPolicy == LockscreenNotificationPolicy.DISABLED) {
+                            InlineNoticeBanner(
+                                icon = Icons.Rounded.WarningAmber,
+                                text = "检测到系统已关闭锁屏通知显示，锁屏人脸展开功能无法生效。请前往锁屏通知设置改为「显示通知但隐藏内容」。",
+                                isWarning = true,
+                                actionLabel = "锁屏通知设置",
+                                onAction = {
+                                    if (!HyperOsDiagnostics.openLockscreenNotificationSettings(context)) {
+                                        onShowMessage("无法直接打开系统锁屏通知设置")
+                                    }
+                                },
                             )
                         } else if (!envSnapshot.lockscreenRedactsByDefault) {
                             InlineNoticeBanner(

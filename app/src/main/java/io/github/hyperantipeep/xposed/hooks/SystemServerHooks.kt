@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
+import io.github.hyperantipeep.BuildConfig
 import io.github.hyperantipeep.config.TargetScope
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.HookReport
@@ -62,6 +63,34 @@ internal object HardwareAonProbePolicy {
 }
 
 /**
+ * Pure access-control matrix for the `system_server` Binder bridge.
+ *
+ * Privileged HyperOS scopes receive full engine control, while our companion UI app
+ * (`io.github.dopoil.hyperantipeep`) is strictly confined to read-only diagnostic queries.
+ */
+internal object BridgeAccessPolicy {
+    enum class CallerRole {
+        PRIVILEGED_SCOPE,
+        DIAGNOSTIC_APP,
+        UNAUTHORIZED,
+    }
+
+    fun isReadOnlyDiagnosticOp(op: Int): Boolean {
+        return op == AntiPeepProtocol.OP_PING ||
+            op == AntiPeepProtocol.OP_GET_HARDWARE_STATE ||
+            op == AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS
+    }
+
+    fun isOperationAllowed(role: CallerRole, op: Int): Boolean {
+        return when (role) {
+            CallerRole.PRIVILEGED_SCOPE -> true
+            CallerRole.DIAGNOSTIC_APP -> isReadOnlyDiagnosticOp(op)
+            CallerRole.UNAUTHORIZED -> false
+        }
+    }
+}
+
+/**
  * {@code system_server} hooks for HyperOS:
  * 1. Piggybacks an SELinux-safe Binder IPC channel on {@code miui.security.ISecurityManager$Stub}
  *    (hosted by {@code com.miui.server.SecurityManagerService}, registered as {@code "security"})
@@ -103,6 +132,8 @@ object SystemServerHooks : ScopeHookHandler {
         TargetScope.INCALL_UI.packageName,
         TargetScope.NOTIFICATION_CENTER.packageName,
     )
+    private const val DIAGNOSTIC_APP_PACKAGE = BuildConfig.APPLICATION_ID
+    private const val PER_USER_UID_RANGE = 100_000
 
     override val scope: TargetScope = TargetScope.SYSTEM
 
@@ -132,6 +163,7 @@ object SystemServerHooks : ScopeHookHandler {
 
     private val hostLock = Any()
     private val authorizedUidCache = ConcurrentHashMap.newKeySet<Int>()
+    private val diagnosticUidCache = ConcurrentHashMap.newKeySet<Int>()
     private val relayedSessions = ConcurrentHashMap<IBinder, RelayedSession>()
 
     override fun install(
@@ -199,7 +231,8 @@ object SystemServerHooks : ScopeHookHandler {
 
     private fun handleBridgeTransact(serviceObj: Any?, data: Parcel, reply: Parcel?): Boolean {
         val callingUid = Binder.getCallingUid()
-        if (!isAuthorizedCallerUid(serviceObj, callingUid)) {
+        val callerRole = resolveCallerRole(serviceObj, callingUid)
+        if (callerRole == BridgeAccessPolicy.CallerRole.UNAUTHORIZED) {
             ModuleLog.w("[system_server] Rejected unauthorized bridge caller uid=$callingUid")
             reply?.writeException(SecurityException("Unauthorized HyperAntiPeep caller uid=$callingUid"))
             return true
@@ -208,6 +241,11 @@ object SystemServerHooks : ScopeHookHandler {
         return try {
             data.enforceInterface(AntiPeepProtocol.INTERFACE_DESCRIPTOR)
             val op = data.readInt()
+            if (!BridgeAccessPolicy.isOperationAllowed(callerRole, op)) {
+                ModuleLog.w("[system_server] Rejected non-diagnostic op=$op from role=$callerRole uid=$callingUid")
+                reply?.writeException(SecurityException("HyperAntiPeep op=$op requires privileged scope caller"))
+                return true
+            }
             when (op) {
                 AntiPeepProtocol.OP_PING -> {
                     reply?.writeNoException()
@@ -229,6 +267,17 @@ object SystemServerHooks : ScopeHookHandler {
                     val hasFaces = relayHasEnrolledFaces(userId)
                     reply?.writeNoException()
                     reply?.writeInt(if (hasFaces) 1 else 0)
+                }
+                AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS -> {
+                    val requestedUserId = data.readInt()
+                    val effectiveUserId = if (callerRole == BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP) {
+                        (callingUid / PER_USER_UID_RANGE).coerceAtLeast(0)
+                    } else {
+                        requestedUserId
+                    }
+                    val status = relayGetDiagnosticFaceStatus(effectiveUserId)
+                    reply?.writeNoException()
+                    reply?.writeInt(status)
                 }
                 AntiPeepProtocol.OP_GET_HARDWARE_STATE -> {
                     val state = probeNativeAonHardware(serviceObj)
@@ -275,20 +324,30 @@ object SystemServerHooks : ScopeHookHandler {
             uid == Process.ROOT_UID
     }
 
-    private fun isAuthorizedCallerUid(serviceObj: Any?, uid: Int): Boolean {
+    private fun resolveCallerRole(serviceObj: Any?, uid: Int): BridgeAccessPolicy.CallerRole {
         if (isPrivilegedCallerUid(uid) || authorizedUidCache.contains(uid)) {
-            return true
+            return BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE
         }
-        val ctx = resolveContext(serviceObj) ?: return false
+        if (diagnosticUidCache.contains(uid)) {
+            return BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP
+        }
+        val ctx = resolveContext(serviceObj) ?: return BridgeAccessPolicy.CallerRole.UNAUTHORIZED
         val identity = Binder.clearCallingIdentity()
         return try {
             val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }.getOrNull()
-            val allowed = pkgs?.any { it in ALLOWED_CLIENT_PACKAGES } == true
-            if (allowed) {
-                authorizedUidCache.add(uid)
-                ModuleLog.i("[system_server] Authorized scope bridge caller uid=$uid pkgs=${pkgs?.joinToString()}")
+            when {
+                pkgs?.any { it in ALLOWED_CLIENT_PACKAGES } == true -> {
+                    authorizedUidCache.add(uid)
+                    ModuleLog.i("[system_server] Authorized scope bridge caller uid=$uid pkgs=${pkgs.joinToString()}")
+                    BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE
+                }
+                pkgs?.any { it == DIAGNOSTIC_APP_PACKAGE } == true -> {
+                    diagnosticUidCache.add(uid)
+                    ModuleLog.i("[system_server] Authorized read-only diagnostic caller uid=$uid")
+                    BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP
+                }
+                else -> BridgeAccessPolicy.CallerRole.UNAUTHORIZED
             }
-            allowed
         } finally {
             Binder.restoreCallingIdentity(identity)
         }
@@ -350,6 +409,28 @@ object SystemServerHooks : ScopeHookHandler {
         } catch (tr: Throwable) {
             ModuleLog.w("[system_server] relayHasEnrolledFaces failed: ${tr.message}")
             false
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    private fun relayGetDiagnosticFaceStatus(userId: Int): Int {
+        val host = engineHostBinder ?: return AntiPeepProtocol.FACE_DIAG_UNKNOWN
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            data.writeInterfaceToken(AntiPeepProtocol.ENGINE_HOST_DESCRIPTOR)
+            data.writeInt(userId)
+            val ok = host.transact(AntiPeepProtocol.HOST_OP_GET_FACE_DIAGNOSTIC_STATUS, data, reply, 0)
+            if (!ok) return AntiPeepProtocol.FACE_DIAG_UNKNOWN
+            reply.readException()
+            reply.readInt()
+        } catch (tr: Throwable) {
+            ModuleLog.w("[system_server] relayGetDiagnosticFaceStatus failed: ${tr.message}")
+            AntiPeepProtocol.FACE_DIAG_UNKNOWN
         } finally {
             Binder.restoreCallingIdentity(identity)
             data.recycle()

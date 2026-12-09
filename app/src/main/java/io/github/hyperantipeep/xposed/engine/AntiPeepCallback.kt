@@ -1,8 +1,10 @@
 package io.github.hyperantipeep.xposed.engine
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.os.Binder
 import android.os.IBinder
+import android.os.IInterface
 import android.os.Parcel
 import io.github.hyperantipeep.xposed.ModuleLog
 
@@ -109,14 +111,51 @@ object AntiPeepBinderClient {
     private var resolvedCarrierName: String? = null
 
     @SuppressLint("PrivateApi", "BlockedPrivateApi")
-    private fun lookupServiceBinder(serviceName: String): IBinder? {
-        return runCatching {
+    private fun lookupServiceBinder(serviceName: String, context: Context? = null): IBinder? {
+        val direct = runCatching {
             val sm = Class.forName("android.os.ServiceManager")
             val getService = sm.getDeclaredMethod("getService", String::class.java).apply {
                 isAccessible = true
             }
             getService.invoke(null, serviceName) as? IBinder
         }.getOrNull()
+        if (direct != null) return direct
+        if (context == null) return null
+
+        // Fallback for untrusted_app if hidden ServiceManager.getService is ever restricted:
+        // unwrap the underlying IBinder from the system manager returned by Context.getSystemService.
+        val fromManager = runCatching {
+            val mgr = context.getSystemService(serviceName) ?: return@runCatching null
+            if (mgr is IBinder) return@runCatching mgr
+            if (mgr is IInterface) return@runCatching mgr.asBinder()
+            var cur: Class<*>? = mgr.javaClass
+            while (cur != null && cur != Any::class.java) {
+                for (field in cur.declaredFields) {
+                    if (IBinder::class.java.isAssignableFrom(field.type) ||
+                        IInterface::class.java.isAssignableFrom(field.type)
+                    ) {
+                        field.isAccessible = true
+                        val value = field.get(mgr)
+                        when (value) {
+                            is IBinder -> return@runCatching value
+                            is IInterface -> return@runCatching value.asBinder()
+                        }
+                    }
+                }
+                cur = cur.superclass
+            }
+            null
+        }.getOrNull()
+        if (fromManager != null) return fromManager
+
+        if (serviceName == AntiPeepProtocol.FALLBACK_CARRIER_SERVICE_NAME) {
+            return runCatching {
+                val amClass = Class.forName("android.app.ActivityManager")
+                val getService = amClass.getDeclaredMethod("getService").apply { isAccessible = true }
+                (getService.invoke(null) as? IInterface)?.asBinder()
+            }.getOrNull()
+        }
+        return null
     }
 
     private fun pingBinder(remote: IBinder): Boolean {
@@ -137,28 +176,30 @@ object AntiPeepBinderClient {
         }
     }
 
-    private fun getCarrierBinder(): IBinder? {
+    private fun getCarrierBinder(context: Context? = null, requireVerifiedPing: Boolean = false): IBinder? {
         val cachedName = resolvedCarrierName
         if (cachedName != null) {
-            val binder = lookupServiceBinder(cachedName)
-            if (binder != null && binder.isBinderAlive) return binder
+            val binder = lookupServiceBinder(cachedName, context)
+            if (binder != null && binder.isBinderAlive && (!requireVerifiedPing || pingBinder(binder))) {
+                return binder
+            }
             resolvedCarrierName = null
         }
 
-        val primary = lookupServiceBinder(AntiPeepProtocol.CARRIER_SERVICE_NAME)
+        val primary = lookupServiceBinder(AntiPeepProtocol.CARRIER_SERVICE_NAME, context)
         if (primary != null && pingBinder(primary)) {
             resolvedCarrierName = AntiPeepProtocol.CARRIER_SERVICE_NAME
             return primary
         }
 
-        val fallback = lookupServiceBinder(AntiPeepProtocol.FALLBACK_CARRIER_SERVICE_NAME)
+        val fallback = lookupServiceBinder(AntiPeepProtocol.FALLBACK_CARRIER_SERVICE_NAME, context)
         if (fallback != null && pingBinder(fallback)) {
             resolvedCarrierName = AntiPeepProtocol.FALLBACK_CARRIER_SERVICE_NAME
             ModuleLog.i("AntiPeepBinderClient switched to fallback carrier service '${AntiPeepProtocol.FALLBACK_CARRIER_SERVICE_NAME}'")
             return fallback
         }
 
-        return primary ?: fallback
+        return if (requireVerifiedPing) null else (primary ?: fallback)
     }
 
     fun ping(): Boolean {
@@ -200,8 +241,11 @@ object AntiPeepBinderClient {
         }
     }
 
-    fun getHardwareState(): Int {
-        val remote = getCarrierBinder() ?: return AntiPeepProtocol.HW_STATE_UNKNOWN
+    fun getHardwareState(context: Context? = null): Int {
+        val remote = getCarrierBinder(
+            context = context,
+            requireVerifiedPing = context != null,
+        ) ?: return AntiPeepProtocol.HW_STATE_UNKNOWN
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         return try {
@@ -213,6 +257,29 @@ object AntiPeepBinderClient {
             reply.readInt()
         } catch (_: Throwable) {
             AntiPeepProtocol.HW_STATE_UNKNOWN
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    fun getDiagnosticFaceStatus(userId: Int, context: Context? = null): Int {
+        val remote = getCarrierBinder(
+            context = context,
+            requireVerifiedPing = true,
+        ) ?: return AntiPeepProtocol.FACE_DIAG_UNKNOWN
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(AntiPeepProtocol.INTERFACE_DESCRIPTOR)
+            data.writeInt(AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS)
+            data.writeInt(userId)
+            val ok = remote.transact(AntiPeepProtocol.BRIDGE_TX_CODE, data, reply, 0)
+            if (!ok) return AntiPeepProtocol.FACE_DIAG_UNKNOWN
+            reply.readException()
+            reply.readInt()
+        } catch (_: Throwable) {
+            AntiPeepProtocol.FACE_DIAG_UNKNOWN
         } finally {
             data.recycle()
             reply.recycle()

@@ -28,11 +28,13 @@ object AntiPeepProtocol {
     const val OP_START_SESSION = 4
     const val OP_CANCEL_SESSION = 5
     const val OP_REGISTER_ENGINE_HOST = 6
+    const val OP_GET_DIAGNOSTIC_FACE_STATUS = 7
 
     // Engine host transaction codes (system_server relay -> SystemUI engine host)
     const val HOST_OP_HAS_ENROLLED_FACES = 1
     const val HOST_OP_START_SESSION = 2
     const val HOST_OP_CANCEL_SESSION = 3
+    const val HOST_OP_GET_FACE_DIAGNOSTIC_STATUS = 4
 
     // Callback transaction codes (from system_server -> client Binder)
     const val CB_ON_VERDICT = 1
@@ -42,6 +44,12 @@ object AntiPeepProtocol {
     const val HW_STATE_UNKNOWN = 0
     const val HW_STATE_NATIVE_AON_PRESENT = 1
     const val HW_STATE_NATIVE_AON_ABSENT = 2
+
+    // Tri-state diagnostic face enrollment status reported by OP_GET_DIAGNOSTIC_FACE_STATUS
+    const val FACE_DIAG_UNKNOWN = 0
+    const val FACE_DIAG_ENROLLED = 1
+    const val FACE_DIAG_NOT_ENROLLED = 2
+    const val FACE_DIAG_UNAVAILABLE = 3
 
     // Verification verdicts delivered to clients
     const val VERDICT_OWNER_ALONE = 0

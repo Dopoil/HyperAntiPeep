@@ -46,7 +46,9 @@ import io.github.hyperantipeep.ui.tabs.DiagnosticsTab
 import io.github.hyperantipeep.ui.tabs.OverviewTab
 import io.github.hyperantipeep.ui.tabs.StrategyTab
 import io.github.hyperantipeep.ui.theme.HyperAntiPeepTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class ControlPanelTab(
     val label: String,
@@ -84,13 +86,34 @@ private fun HyperAntiPeepControlPanel() {
 
     var currentTab by rememberSaveable { mutableStateOf(ControlPanelTab.OVERVIEW) }
     var showAppPicker by rememberSaveable { mutableStateOf(false) }
-    var envSnapshot by remember { mutableStateOf(HyperOsDiagnostics.inspect(context)) }
+    var envSnapshot by remember { mutableStateOf(HyperOsDiagnostics.inspect(context, queryBridge = false)) }
+
+    val refreshEnvironment: () -> Unit = {
+        coroutineScope.launch {
+            envSnapshot = withContext(Dispatchers.IO) {
+                HyperOsDiagnostics.inspect(context, queryBridge = true)
+            }
+        }
+    }
+
+    LaunchedEffect(
+        currentTab,
+        serviceState.connected,
+        serviceState.activeScopes,
+        serviceState.runningTargets,
+    ) {
+        if (currentTab == ControlPanelTab.DIAGNOSTICS || currentTab == ControlPanelTab.OVERVIEW) {
+            envSnapshot = withContext(Dispatchers.IO) {
+                HyperOsDiagnostics.inspect(context, queryBridge = true)
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 XposedServiceManager.refreshServiceState()
-                envSnapshot = HyperOsDiagnostics.inspect(context)
+                refreshEnvironment()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -177,7 +200,7 @@ private fun HyperAntiPeepControlPanel() {
                         envSnapshot = envSnapshot,
                         onRefresh = {
                             XposedServiceManager.refreshServiceState()
-                            envSnapshot = HyperOsDiagnostics.inspect(context)
+                            refreshEnvironment()
                             showMessage("已刷新框架与系统环境状态")
                         },
                         onRequestMissingScopes = {

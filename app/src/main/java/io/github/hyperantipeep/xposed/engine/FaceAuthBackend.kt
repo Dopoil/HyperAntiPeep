@@ -6,7 +6,9 @@ import android.hardware.face.FaceManager
 import android.os.Binder
 import android.os.CancellationSignal
 import android.os.Handler
+import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
 
@@ -25,6 +27,13 @@ interface FaceAuthListener {
 interface FaceAuthBackend {
     val isTeeSecureCamera: Boolean get() = false
     fun hasEnrolledFaces(userId: Int): Boolean
+    fun queryDiagnosticFaceStatus(userId: Int): Int {
+        return if (hasEnrolledFaces(userId)) {
+            AntiPeepProtocol.FACE_DIAG_ENROLLED
+        } else {
+            AntiPeepProtocol.FACE_DIAG_NOT_ENROLLED
+        }
+    }
     fun resolveEffectiveUserId(requestedUserId: Int): Int
     fun isInteractive(): Boolean
     fun authenticate(userId: Int, listener: FaceAuthListener): CancelHandle
@@ -140,6 +149,23 @@ class MiuiFaceAuthBackend(
     private fun hasEnrolledRaw(mgr: ResolvedManager, userId: Int): Boolean {
         return when (mgr) {
             is ResolvedManager.Miui -> {
+                if (!mgr.isTee) {
+                    // Non-TEE HyperOS devices store enrollment count in Settings.Secure and mirror
+                    // it asynchronously into MiuiFaceManager via FaceObserver. Reading Settings.Secure
+                    // directly avoids transient observer lag immediately after post-install enrollment
+                    // or face template deletion.
+                    val directSetting = readNonTeeEnrollmentSetting(userId)
+                    if (directSetting != null) return directSetting
+                } else if (userId > 0) {
+                    // MiuiFaceManager.hasEnrolledTemplates(int) ignores userId and calls 0-arg
+                    // mFaceManager.hasEnrolledTemplates(). For secondary users, query the underlying
+                    // FaceManager with userId directly when available.
+                    val innerFaceMgr = HookRegistry.getFieldValue(mgr.manager, "mFaceManager") as? FaceManager
+                    if (innerFaceMgr != null) {
+                        val userScoped = runCatching { innerFaceMgr.hasEnrolledTemplates(userId) }.getOrNull()
+                        if (userScoped != null) return userScoped
+                    }
+                }
                 try {
                     mgr.manager.hasEnrolledTemplates(userId)
                 } catch (_: NoSuchMethodError) {
@@ -164,6 +190,31 @@ class MiuiFaceAuthBackend(
         }
     }
 
+    private fun readNonTeeEnrollmentSetting(userId: Int): Boolean? {
+        val hasFeature = readSecureIntForUser(SETTING_FACE_UNLOCK_HAS_FEATURE, -1, userId)
+        if (hasFeature < 0) return null
+        val validFeature = readSecureIntForUser(SETTING_FACE_UNLOCK_VALID_FEATURE, 1, userId)
+        return hasFeature > 0 && validFeature != 0
+    }
+
+    private fun readSecureIntForUser(key: String, defaultValue: Int, userId: Int): Int {
+        val cr = context.contentResolver
+        if (userId > 0) {
+            val reflected = runCatching {
+                val method = Settings.Secure::class.java.getMethod(
+                    "getIntForUser",
+                    android.content.ContentResolver::class.java,
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                )
+                method.invoke(null, cr, key, defaultValue, userId) as? Int
+            }.getOrNull()
+            if (reflected != null) return reflected
+        }
+        return runCatching { Settings.Secure.getInt(cr, key, defaultValue) }.getOrDefault(defaultValue)
+    }
+
     override fun hasEnrolledFaces(userId: Int): Boolean {
         return withSystemIdentity {
             val mgr = resolveManager() ?: return@withSystemIdentity false
@@ -172,6 +223,19 @@ class MiuiFaceAuthBackend(
                 return@withSystemIdentity hasEnrolledRaw(mgr, 0)
             }
             false
+        }
+    }
+
+    override fun queryDiagnosticFaceStatus(userId: Int): Int {
+        return withSystemIdentity {
+            val mgr = resolveManager() ?: return@withSystemIdentity AntiPeepProtocol.FACE_DIAG_UNAVAILABLE
+            val enrolled = hasEnrolledRaw(mgr, userId) ||
+                (userId == AntiPeepProtocol.XSPACE_USER_ID && hasEnrolledRaw(mgr, 0))
+            if (enrolled) {
+                AntiPeepProtocol.FACE_DIAG_ENROLLED
+            } else {
+                AntiPeepProtocol.FACE_DIAG_NOT_ENROLLED
+            }
         }
     }
 
@@ -317,6 +381,8 @@ class MiuiFaceAuthBackend(
     companion object {
         private const val MIUI_FACE_SERVICE = "miui_face"
         private const val STD_FACE_SERVICE = "face"
+        private const val SETTING_FACE_UNLOCK_HAS_FEATURE = "face_unlock_has_feature"
+        private const val SETTING_FACE_UNLOCK_VALID_FEATURE = "face_unlock_valid_feature"
 
         internal fun detectTeeSecureCamera(managerObj: Any?): Boolean {
             if (managerObj == null) return false
@@ -324,6 +390,34 @@ class MiuiFaceAuthBackend(
             if (direct != null) return direct
             val prefixed = HookRegistry.getFieldValue(managerObj, "mIsSupportTee") as? Boolean
             return prefixed ?: false
+        }
+
+        private fun resolveFaceServiceInterface(
+            ifaceClass: Class<*>,
+            stdFaceManager: FaceManager?,
+        ): Any? {
+            if (stdFaceManager != null) {
+                val fromField = HookRegistry.getFieldValue(stdFaceManager, "mService")
+                if (fromField != null && ifaceClass.isInstance(fromField)) {
+                    return fromField
+                }
+                val scanned = HookRegistry.getFieldValueByPredicate(stdFaceManager) { field ->
+                    ifaceClass.isAssignableFrom(field.type)
+                }
+                if (scanned != null && ifaceClass.isInstance(scanned)) {
+                    return scanned
+                }
+            }
+            return runCatching {
+                val sm = Class.forName("android.os.ServiceManager")
+                val getService = sm.getDeclaredMethod("getService", String::class.java).apply {
+                    isAccessible = true
+                }
+                val binder = getService.invoke(null, STD_FACE_SERVICE) as? IBinder ?: return@runCatching null
+                val stubClass = Class.forName("${ifaceClass.name}\$Stub", false, ifaceClass.classLoader)
+                val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
+                asInterface.invoke(null, binder)
+            }.getOrNull()
         }
 
         internal fun createDedicatedMiuiFaceManager(
@@ -342,7 +436,7 @@ class MiuiFaceAuthBackend(
                 os4Ctor.isAccessible = true
                 val instance = runCatching { os4Ctor.newInstance(context, stdFaceManager) }.getOrNull()
                 if (instance != null) {
-                    val isSupportTee = (HookRegistry.getFieldValue(instance, "isSupportTee") as? Boolean) ?: false
+                    val isSupportTee = detectTeeSecureCamera(instance)
                     if (isSupportTee && stdFaceManager == null) {
                         ModuleLog.w(
                             "MiuiFaceManager requires TEE FaceManager but standard face service is null; " +
@@ -355,6 +449,9 @@ class MiuiFaceAuthBackend(
             }
 
             // 2. HyperOS 3 signature: MiuiFaceManager(Context, IFaceService)
+            //    On HyperOS 3 TEE devices, BaseMiuiFaceManager.<init> executes
+            //    `if (isSupportTee) mFaceManager = new FaceManager(context, service);`.
+            //    Passing null leaves mFaceManager.mService == null and breaks hasEnrolledTemplates/auth.
             val ifaceClass = runCatching {
                 Class.forName("android.hardware.face.IFaceService", false, clazz.classLoader)
             }.getOrNull()
@@ -364,7 +461,19 @@ class MiuiFaceAuthBackend(
                 }.getOrNull()
                 if (os3Ctor != null) {
                     os3Ctor.isAccessible = true
-                    runCatching { os3Ctor.newInstance(context, null) }.getOrNull()?.let { return it }
+                    val faceService = resolveFaceServiceInterface(ifaceClass, stdFaceManager)
+                    val instance = runCatching { os3Ctor.newInstance(context, faceService) }.getOrNull()
+                    if (instance != null) {
+                        val isSupportTee = detectTeeSecureCamera(instance)
+                        if (isSupportTee && faceService == null) {
+                            ModuleLog.w(
+                                "HyperOS 3 TEE MiuiFaceManager requires IFaceService but it is null; " +
+                                    "falling back to system service lookup"
+                            )
+                            return null
+                        }
+                        return instance
+                    }
                 }
             }
 
@@ -375,13 +484,14 @@ class MiuiFaceAuthBackend(
             } ?: return null
             fallbackCtor.isAccessible = true
             val p1 = fallbackCtor.parameterTypes[1]
-            val secondArg: Any? = if (p1 != Any::class.java && p1.isAssignableFrom(FaceManager::class.java)) {
-                stdFaceManager
-            } else {
-                null
+            val secondArg: Any? = when {
+                p1 != Any::class.java && p1.isAssignableFrom(FaceManager::class.java) -> stdFaceManager
+                ifaceClass != null && p1 != Any::class.java && p1.isAssignableFrom(ifaceClass) ->
+                    resolveFaceServiceInterface(ifaceClass, stdFaceManager)
+                else -> null
             }
             val instance = runCatching { fallbackCtor.newInstance(context, secondArg) }.getOrNull() ?: return null
-            val isSupportTee = (HookRegistry.getFieldValue(instance, "isSupportTee") as? Boolean) ?: false
+            val isSupportTee = detectTeeSecureCamera(instance)
             if (isSupportTee && secondArg == null) {
                 return null
             }

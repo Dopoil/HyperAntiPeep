@@ -51,7 +51,11 @@ import io.github.hyperantipeep.BuildConfig
 import io.github.hyperantipeep.config.ConfigSnapshot
 import io.github.hyperantipeep.config.TargetScope
 import io.github.hyperantipeep.data.FaceRecognitionStatus
+import io.github.hyperantipeep.data.HardwareAonStatus
+import io.github.hyperantipeep.data.HyperOsDiagnostics
 import io.github.hyperantipeep.data.HyperOsEnvironmentSnapshot
+import io.github.hyperantipeep.data.LockscreenFaceUnlockConflictState
+import io.github.hyperantipeep.data.LockscreenNotificationPolicy
 import io.github.hyperantipeep.service.RunningTargetInfo
 import io.github.hyperantipeep.service.XposedServiceState
 import io.github.hyperantipeep.ui.components.ActionPreferenceRow
@@ -241,8 +245,19 @@ fun DiagnosticsTab(
                         "未录入",
                         BadgeTone.ERROR,
                     )
+                    FaceRecognitionStatus.SUPPORTED_PENDING_VERIFICATION -> {
+                        val bridgeScopesReady = serviceState.connected &&
+                            TargetScope.SYSTEM in serviceState.activeScopes &&
+                            TargetScope.SYSTEM_UI in serviceState.activeScopes
+                        val hint = if (bridgeScopesReady) {
+                            "设备采用 TEE 安全人脸架构，重启设备使系统框架与系统界面加载新版桥接后可实时读取录入状态"
+                        } else {
+                            "设备采用 TEE 安全人脸架构，激活模块、勾选「系统框架」与「系统界面」作用域并重启后可实时读取录入状态"
+                        }
+                        Triple(hint, "待激活检测", BadgeTone.NEUTRAL)
+                    }
                     FaceRecognitionStatus.UNAVAILABLE -> Triple(
-                        "未检测到系统人脸识别组件（com.miui.face）",
+                        "当前设备未检测到可用的系统人脸识别服务（miui_face / face）",
                         "不支持",
                         BadgeTone.NEUTRAL,
                     )
@@ -252,6 +267,61 @@ fun DiagnosticsTab(
                     subtitle = faceSubtitle,
                     badgeText = faceBadge,
                     badgeTone = faceTone,
+                )
+                if (envSnapshot.faceRecognitionStatus == FaceRecognitionStatus.SUPPORTED_NOT_ENROLLED) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 12.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                if (!HyperOsDiagnostics.openFaceEnrollSettings(context)) {
+                                    onShowMessage("无法直接打开系统人脸录入设置，请手动前往「密码与安全」")
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("前往录入人脸")
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                }
+                CardDivider()
+
+                val (aonSub, aonBadge, aonTone) = when (envSnapshot.hardwareAonStatus) {
+                    HardwareAonStatus.NATIVE_AON_PRESENT -> Triple(
+                        "检测到原生硬件 AON 且系统原厂开放通知防偷窥，可在总览按需切换「自动协同」或「仅原生 AON」",
+                        "支持 AON",
+                        BadgeTone.POSITIVE,
+                    )
+                    HardwareAonStatus.FACE_2D_ONLY -> Triple(
+                        "当前机型未启用原生通知 AON，将由本模块 2D 人脸与端侧多人脸引擎统一接管",
+                        "2D 引擎",
+                        BadgeTone.NEUTRAL,
+                    )
+                    HardwareAonStatus.HARDWARE_AON_UNVERIFIED -> Triple(
+                        "检测到硬件 AON 组件，激活模块并重启后将进一步核验原厂通知防偷窥开关支持",
+                        "待核验",
+                        BadgeTone.NEUTRAL,
+                    )
+                    HardwareAonStatus.UNKNOWN -> Triple(
+                        "尚未连接系统框架桥接，激活模块并重启后可读取硬件 AON 能力探测结果",
+                        "待检测",
+                        BadgeTone.NEUTRAL,
+                    )
+                }
+                DiagStatusRow(
+                    title = "原生硬件 AON 能力",
+                    subtitle = aonSub,
+                    badgeText = aonBadge,
+                    badgeTone = aonTone,
                 )
                 CardDivider()
 
@@ -280,20 +350,28 @@ fun DiagnosticsTab(
                 )
                 CardDivider()
 
-                val (faceLockSub, faceLockBadge, faceLockTone) = when (envSnapshot.nativeLockscreenFaceUnlockState) {
-                    1 -> Triple(
-                        "系统已启用锁屏人脸解锁，锁屏解锁期间模块会自动避让前摄",
-                        "已开启",
-                        BadgeTone.WARNING,
+                val (faceLockSub, faceLockBadge, faceLockTone) = when (envSnapshot.lockscreenFaceUnlockConflict) {
+                    LockscreenFaceUnlockConflictState.NO_FACE_ENROLLED -> Triple(
+                        "当前未录入系统人脸，不存在锁屏前置相机争夺冲突",
+                        "无冲突",
+                        BadgeTone.NEUTRAL,
                     )
-                    0 -> Triple(
+                    LockscreenFaceUnlockConflictState.DISABLED -> Triple(
                         "未开启系统锁屏人脸解锁，与本模块锁屏展开通知无相机冲突",
                         "无冲突",
                         BadgeTone.POSITIVE,
                     )
-                    else -> Triple(
-                        "未读取到锁屏人脸解锁状态，可按需检查系统安全设置",
-                        "未知",
+                    LockscreenFaceUnlockConflictState.ENABLED_CONFLICT -> {
+                        val sub = if (envSnapshot.lockscreenFaceStayOnScreen == 1) {
+                            "系统已启用锁屏人脸解锁（已开启「解锁后停留在锁屏」），解锁期间模块会自动避让前摄"
+                        } else {
+                            "系统已启用锁屏人脸解锁，锁屏解锁期间模块会自动避让前摄"
+                        }
+                        Triple(sub, "已开启", BadgeTone.WARNING)
+                    }
+                    LockscreenFaceUnlockConflictState.UNKNOWN -> Triple(
+                        "未显式写入锁屏人脸解锁开关（部分系统默认开启），可按需在「密码与安全」中确认",
+                        "未设置",
                         BadgeTone.NEUTRAL,
                     )
                 }
@@ -305,16 +383,25 @@ fun DiagnosticsTab(
                 )
                 CardDivider()
 
-                val (lockPrivSub, lockPrivBadge, lockPrivTone) = if (envSnapshot.lockscreenRedactsByDefault) {
-                    Triple(
+                val (lockPrivSub, lockPrivBadge, lockPrivTone) = when (envSnapshot.lockscreenNotificationPolicy) {
+                    LockscreenNotificationPolicy.HIDE_CONTENT -> Triple(
                         "锁屏默认隐藏敏感通知内容，正视屏幕后由模块弹性展开",
                         "已隐藏",
                         BadgeTone.POSITIVE,
                     )
-                } else {
-                    Triple(
-                        "锁屏当前未默认隐藏通知内容，建议在系统锁屏通知设置中开启隐藏",
+                    LockscreenNotificationPolicy.SHOW_CONTENT -> Triple(
+                        "锁屏当前直接显示通知明文，建议在系统锁屏通知设置中开启「显示通知但隐藏内容」",
                         "明文显示",
+                        BadgeTone.WARNING,
+                    )
+                    LockscreenNotificationPolicy.DISABLED -> Triple(
+                        "系统已关闭锁屏通知显示，锁屏人脸展开通知不会触发",
+                        "不显示通知",
+                        BadgeTone.WARNING,
+                    )
+                    LockscreenNotificationPolicy.UNKNOWN -> Triple(
+                        "当前使用系统默认锁屏通知策略，可前往系统锁屏通知设置确认是否隐藏内容",
+                        "系统默认",
                         BadgeTone.NEUTRAL,
                     )
                 }
@@ -639,33 +726,58 @@ private fun ScopeStatusRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (runningTarget != null) {
+                val versionMismatch = isLoadedVersionOutdated(
+                    loadedVersionCode = runningTarget.loadedVersionCode,
+                    currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "进程运行中：${runningTarget.processName} (PID ${runningTarget.pid} · ${runningTarget.state})",
+                    text = if (versionMismatch) {
+                        "运行旧版本 vCode ${runningTarget.loadedVersionCode}（当前 ${BuildConfig.VERSION_CODE}），重启进程或设备后生效"
+                    } else {
+                        "进程运行中：${runningTarget.processName} (PID ${runningTarget.pid} · ${runningTarget.state})"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.tertiary,
+                    color = if (versionMismatch) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.tertiary
+                    },
                 )
             }
         }
         Spacer(modifier = Modifier.width(8.dp))
+        val versionMismatch = runningTarget != null && isLoadedVersionOutdated(
+            loadedVersionCode = runningTarget.loadedVersionCode,
+            currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
+        )
         StatusPill(
-            text = if (active) "已启用" else "未勾选",
-            containerColor = if (active) {
-                MaterialTheme.colorScheme.tertiaryContainer
-            } else if (scope.required) {
-                MaterialTheme.colorScheme.errorContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHighest
+            text = when {
+                !active -> "未勾选"
+                versionMismatch -> "待重启更新"
+                else -> "已启用"
             },
-            contentColor = if (active) {
-                MaterialTheme.colorScheme.onTertiaryContainer
-            } else if (scope.required) {
-                MaterialTheme.colorScheme.onErrorContainer
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
+            containerColor = when {
+                versionMismatch -> MaterialTheme.colorScheme.secondaryContainer
+                active -> MaterialTheme.colorScheme.tertiaryContainer
+                scope.required -> MaterialTheme.colorScheme.errorContainer
+                else -> MaterialTheme.colorScheme.surfaceContainerHighest
+            },
+            contentColor = when {
+                versionMismatch -> MaterialTheme.colorScheme.onSecondaryContainer
+                active -> MaterialTheme.colorScheme.onTertiaryContainer
+                scope.required -> MaterialTheme.colorScheme.onErrorContainer
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
         )
     }
+}
+
+internal fun isLoadedVersionOutdated(
+    loadedVersionCode: Long,
+    currentVersionCode: Long,
+): Boolean {
+    return loadedVersionCode > 0L && loadedVersionCode != currentVersionCode
 }
 
 private fun findRunningTargetForScope(

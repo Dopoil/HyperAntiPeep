@@ -38,6 +38,15 @@ class FaceAuthBackendTest {
         val service: FakeIFaceService?,
     )
 
+    // Mirrors HyperOS 3 TEE MiuiFaceManager(Context, IFaceService) where isSupportTee = true
+    private class FakeOs3TeeMiuiFaceManager(
+        val context: Context,
+        val service: FakeIFaceService?,
+    ) {
+        @Suppress("unused")
+        val isSupportTee: Boolean = true
+    }
+
     @Test
     fun instantiatesOs4TeeManagerWithStandardFaceManagerAndRejectsNullTeeDelegate() {
         val ctx = ContextWrapper(null)
@@ -84,6 +93,14 @@ class FaceAuthBackendTest {
         assertNotNull(os3)
         assertSame(ctx, os3!!.context)
         assertNull(os3.service)
+
+        // HyperOS 3 TEE manager must NOT be returned with a null IFaceService delegate
+        val brokenOs3Tee = MiuiFaceAuthBackend.createDedicatedMiuiFaceManager(
+            FakeOs3TeeMiuiFaceManager::class.java,
+            ctx,
+            stdFaceMgr,
+        )
+        assertNull(brokenOs3Tee)
     }
 
     @Test

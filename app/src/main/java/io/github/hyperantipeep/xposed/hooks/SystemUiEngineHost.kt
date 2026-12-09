@@ -59,6 +59,7 @@ object SystemUiEngineHost {
                 AntiPeepProtocol.HOST_OP_HAS_ENROLLED_FACES,
                 AntiPeepProtocol.HOST_OP_START_SESSION,
                 AntiPeepProtocol.HOST_OP_CANCEL_SESSION,
+                AntiPeepProtocol.HOST_OP_GET_FACE_DIAGNOSTIC_STATUS,
                 -> handleRemoteRelayTransact(code, data, reply)
                 else -> super.onTransact(code, data, reply, flags)
             }
@@ -154,6 +155,13 @@ object SystemUiEngineHost {
                     val hasFaces = ensureStarted(null)?.hasEnrolledFaces(userId) == true
                     reply?.writeNoException()
                     reply?.writeInt(if (hasFaces) 1 else 0)
+                }
+                AntiPeepProtocol.HOST_OP_GET_FACE_DIAGNOSTIC_STATUS -> {
+                    val userId = data.readInt()
+                    val status = ensureStarted(null)?.queryDiagnosticFaceStatus(userId)
+                        ?: AntiPeepProtocol.FACE_DIAG_UNKNOWN
+                    reply?.writeNoException()
+                    reply?.writeInt(status)
                 }
                 AntiPeepProtocol.HOST_OP_START_SESSION -> {
                     val token = data.readStrongBinder()

@@ -121,6 +121,10 @@ class AntiPeepEngine(
         return backend.hasEnrolledFaces(userId)
     }
 
+    fun queryDiagnosticFaceStatus(userId: Int): Int {
+        return backend.queryDiagnosticFaceStatus(userId)
+    }
+
     fun startSession(
         token: Any,
         callback: AntiPeepClientCallback,
