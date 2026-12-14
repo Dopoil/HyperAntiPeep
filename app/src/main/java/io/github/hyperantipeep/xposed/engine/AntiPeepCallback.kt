@@ -349,7 +349,7 @@ object AntiPeepBinderClient {
             reply.readException()
             reply.readInt() == 1
         } catch (tr: Throwable) {
-            ModuleLog.w("AntiPeepBinderClient.registerEngineHost failed: ${tr.message}")
+            ModuleLog.d("AntiPeepBinderClient.registerEngineHost failed: ${tr.message}")
             false
         } finally {
             data.recycle()

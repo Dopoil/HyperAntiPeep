@@ -110,7 +110,7 @@ class HardwareAonProbePolicyTest {
     }
 
     @Test
-    fun bridgeAccessPolicyConfinesDiagnosticAppToReadOnlyOpsOnly() {
+    fun bridgeAccessPolicyEnforcesFourTierRoleMatrix() {
         val allOps = listOf(
             AntiPeepProtocol.OP_PING,
             AntiPeepProtocol.OP_HAS_ENROLLED_FACES,
@@ -121,15 +121,26 @@ class HardwareAonProbePolicyTest {
             AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS,
         )
 
-        // Privileged HyperOS scopes may invoke every bridge op
+        // SYSTEM_UI_HOST (shared uid=1000 or dedicated-UID Android 17 SystemUI) may invoke every op
         for (op in allOps) {
             assertTrue(
-                "Privileged scope should be allowed op=$op",
-                BridgeAccessPolicy.isOperationAllowed(BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE, op),
+                "SystemUI host should be allowed op=$op",
+                BridgeAccessPolicy.isOperationAllowed(BridgeAccessPolicy.CallerRole.SYSTEM_UI_HOST, op),
             )
             assertFalse(
                 "Unauthorized caller must be denied op=$op",
                 BridgeAccessPolicy.isOperationAllowed(BridgeAccessPolicy.CallerRole.UNAUTHORIZED, op),
+            )
+        }
+
+        // Other privileged scopes (InCallUI, NotificationCenter) may relay sessions/queries,
+        // but MUST NOT register an engine host
+        for (op in allOps) {
+            val expected = op != AntiPeepProtocol.OP_REGISTER_ENGINE_HOST
+            assertEquals(
+                "Privileged scope op=$op expectation mismatch",
+                expected,
+                BridgeAccessPolicy.isOperationAllowed(BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE, op),
             )
         }
 
@@ -165,5 +176,99 @@ class HardwareAonProbePolicyTest {
                 BridgeAccessPolicy.isOperationAllowed(BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP, op),
             )
         }
+    }
+
+    @Test
+    fun bridgeRoleResolutionSupportsDedicatedUidSystemUiOnAndroid17() {
+        val allowed = setOf(
+            "android",
+            "com.android.systemui",
+            "com.android.incallui",
+            "com.miui.notification",
+        )
+
+        // Legacy OS3 / OS4.0.5 shared uid=1000 SystemUI
+        assertEquals(
+            BridgeAccessPolicy.CallerRole.SYSTEM_UI_HOST,
+            BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = true,
+                isPhoneUid = false,
+                packagesForUid = null,
+                isSystemUiVerifiedSystemApp = false,
+                allowedClientPackages = allowed,
+                systemUiPackage = "com.android.systemui",
+                diagnosticAppPackage = "io.github.dopoil.hyperantipeep",
+            ),
+        )
+
+        // Xiaomi 17 Pro Max OS4.0.8+ / Android 17 dedicated uid=10229 SystemUI (verified system app)
+        assertEquals(
+            BridgeAccessPolicy.CallerRole.SYSTEM_UI_HOST,
+            BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = false,
+                isPhoneUid = false,
+                packagesForUid = arrayOf("com.android.systemui"),
+                isSystemUiVerifiedSystemApp = true,
+                allowedClientPackages = allowed,
+                systemUiPackage = "com.android.systemui",
+                diagnosticAppPackage = "io.github.dopoil.hyperantipeep",
+            ),
+        )
+
+        // Unverified non-system package claiming com.android.systemui MUST be rejected
+        assertEquals(
+            BridgeAccessPolicy.CallerRole.UNAUTHORIZED,
+            BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = false,
+                isPhoneUid = false,
+                packagesForUid = arrayOf("com.android.systemui"),
+                isSystemUiVerifiedSystemApp = false,
+                allowedClientPackages = allowed,
+                systemUiPackage = "com.android.systemui",
+                diagnosticAppPackage = "io.github.dopoil.hyperantipeep",
+            ),
+        )
+
+        // InCallUI (dedicated uid=10131) -> PRIVILEGED_SCOPE (cannot register host)
+        assertEquals(
+            BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE,
+            BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = false,
+                isPhoneUid = false,
+                packagesForUid = arrayOf("com.android.incallui"),
+                isSystemUiVerifiedSystemApp = false,
+                allowedClientPackages = allowed,
+                systemUiPackage = "com.android.systemui",
+                diagnosticAppPackage = "io.github.dopoil.hyperantipeep",
+            ),
+        )
+
+        // Companion UI app -> DIAGNOSTIC_APP
+        assertEquals(
+            BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP,
+            BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = false,
+                isPhoneUid = false,
+                packagesForUid = arrayOf("io.github.dopoil.hyperantipeep"),
+                isSystemUiVerifiedSystemApp = false,
+                allowedClientPackages = allowed,
+                systemUiPackage = "com.android.systemui",
+                diagnosticAppPackage = "io.github.dopoil.hyperantipeep",
+            ),
+        )
+
+        // Random third-party app -> UNAUTHORIZED
+        assertEquals(
+            BridgeAccessPolicy.CallerRole.UNAUTHORIZED,
+            BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = false,
+                isPhoneUid = false,
+                packagesForUid = arrayOf("com.example.untrusted"),
+                isSystemUiVerifiedSystemApp = false,
+                allowedClientPackages = allowed,
+                systemUiPackage = "com.android.systemui",
+                diagnosticAppPackage = "io.github.dopoil.hyperantipeep",
+            ),
+        )
     }
 }

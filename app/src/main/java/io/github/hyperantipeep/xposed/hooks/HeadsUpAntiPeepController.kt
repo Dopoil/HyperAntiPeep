@@ -107,6 +107,7 @@ object HeadsUpAntiPeepController {
     private const val DISMISS_CLEANUP_DELAY_MS = 550L
     private const val MAX_TRACKED_ENTRY_AGE_MS = 35_000L
     private const val STALE_SWEEP_INTERVAL_MS = 10_000L
+    private const val HARDWARE_PROBE_RETRY_COOLDOWN_MS = 5_000L
     private const val OP_PACKAGE = "com.android.systemui"
 
     private class TrackedHeadsUpEntry(
@@ -135,6 +136,12 @@ object HeadsUpAntiPeepController {
 
     @Volatile
     private var cachedHardwareState: Int = AntiPeepProtocol.HW_STATE_UNKNOWN
+
+    @Volatile
+    private var lastHardwareProbeFailAtMs: Long = 0L
+
+    @Volatile
+    private var hardwarePrewarmRequested: Boolean = false
 
     @Volatile
     private var initializedDefaultSetting: Boolean = false
@@ -183,16 +190,38 @@ object HeadsUpAntiPeepController {
     private fun resolveHardwareState(): Int {
         val existing = cachedHardwareState
         if (existing != AntiPeepProtocol.HW_STATE_UNKNOWN) return existing
+        val now = SystemClock.elapsedRealtime()
+        val lastFail = lastHardwareProbeFailAtMs
+        if (lastFail > 0L && now - lastFail < HARDWARE_PROBE_RETRY_COOLDOWN_MS) {
+            return AntiPeepProtocol.HW_STATE_UNKNOWN
+        }
         val probed = AntiPeepBinderClient.getHardwareState()
         if (probed != AntiPeepProtocol.HW_STATE_UNKNOWN) {
             cachedHardwareState = probed
+            lastHardwareProbeFailAtMs = 0L
             ModuleLog.i("[SystemUI] Hardware AON state resolved: $probed")
+        } else {
+            lastHardwareProbeFailAtMs = now
         }
         return probed
     }
 
+    private fun prewarmHardwareStateAsync() {
+        if (hardwarePrewarmRequested || cachedHardwareState != AntiPeepProtocol.HW_STATE_UNKNOWN) return
+        hardwarePrewarmRequested = true
+        SystemUiEngineHost.postBackground {
+            resolveHardwareState()
+        }
+    }
+
     fun captureContext(context: Context?) {
         if (context == null) return
+        if (contextRef != null &&
+            SystemUiEngineHost.isReadyAndRegistered &&
+            screenReceiverRegistered.get()
+        ) {
+            return
+        }
         if (contextRef == null) {
             val app = context.applicationContext ?: context
             contextRef = app
@@ -202,6 +231,7 @@ object HeadsUpAntiPeepController {
         }
         SystemUiEngineHost.ensureStarted(contextRef)
         registerScreenOffReceiverIfNeeded()
+        prewarmHardwareStateAsync()
     }
 
     private fun registerScreenOffReceiverIfNeeded() {

@@ -8,6 +8,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
+import android.os.SystemClock
 import io.github.hyperantipeep.xposed.ModuleLog
 import io.github.hyperantipeep.xposed.RemoteConfigClient
 import io.github.hyperantipeep.xposed.engine.AntiPeepBinderClient
@@ -20,8 +21,101 @@ import io.github.hyperantipeep.xposed.engine.HandlerEngineScheduler
 import io.github.hyperantipeep.xposed.engine.MiuiFaceAuthBackend
 
 /**
+ * Pure single-flight, exponential-backoff, and circuit-breaker gate for asynchronous
+ * `SystemUI -> system_server` engine host registration.
+ *
+ * Prevents hot-path UI callbacks on SystemUI's 120Hz main thread from ever performing synchronous
+ * Binder IPC or spamming retries when the `system_server` bridge is temporarily unavailable.
+ */
+internal class BridgeRegistrationGate(
+    private val maxFastRetries: Int = DEFAULT_MAX_FAST_RETRIES,
+    private val baseRetryDelayMs: Long = DEFAULT_BASE_RETRY_DELAY_MS,
+    private val circuitBreakerCooldownMs: Long = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
+) {
+    data class FailureAction(
+        val retryDelayMs: Long?,
+        val shouldLogWarning: Boolean,
+        val circuitOpened: Boolean,
+        val attemptNumber: Int,
+    )
+
+    @Volatile
+    var isRegistered: Boolean = false
+        private set
+
+    private var inFlight: Boolean = false
+    private var consecutiveFailures: Int = 0
+    private var nextAllowedAtMs: Long = 0L
+    private var loggedFirstFailure: Boolean = false
+    private var loggedCircuitOpen: Boolean = false
+
+    fun tryAcquire(nowMs: Long): Boolean {
+        if (isRegistered) return false
+        synchronized(this) {
+            if (isRegistered || inFlight || nowMs < nextAllowedAtMs) return false
+            inFlight = true
+            return true
+        }
+    }
+
+    fun onDispatchAborted() {
+        synchronized(this) {
+            inFlight = false
+        }
+    }
+
+    fun onSucceeded() {
+        synchronized(this) {
+            isRegistered = true
+            inFlight = false
+            consecutiveFailures = 0
+            nextAllowedAtMs = 0L
+            loggedFirstFailure = false
+            loggedCircuitOpen = false
+        }
+    }
+
+    fun onFailed(nowMs: Long): FailureAction {
+        synchronized(this) {
+            inFlight = false
+            val attempt = ++consecutiveFailures
+            return if (attempt <= maxFastRetries) {
+                val shift = (attempt - 1).coerceAtMost(5)
+                val delayMs = baseRetryDelayMs shl shift
+                nextAllowedAtMs = nowMs + delayMs
+                val logWarn = !loggedFirstFailure
+                loggedFirstFailure = true
+                FailureAction(
+                    retryDelayMs = delayMs,
+                    shouldLogWarning = logWarn,
+                    circuitOpened = false,
+                    attemptNumber = attempt,
+                )
+            } else {
+                nextAllowedAtMs = nowMs + circuitBreakerCooldownMs
+                val logCircuit = !loggedCircuitOpen
+                loggedCircuitOpen = true
+                FailureAction(
+                    retryDelayMs = null,
+                    shouldLogWarning = logCircuit,
+                    circuitOpened = true,
+                    attemptNumber = attempt,
+                )
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_FAST_RETRIES = 6
+        const val DEFAULT_BASE_RETRY_DELAY_MS = 1_000L
+        const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = 60_000L
+    }
+}
+
+/**
  * Hosts the unified [AntiPeepEngine] inside `com.android.systemui` (`u:r:system_app:s0`,
- * `uid=1000`, `CAMERA` + `USE_BIOMETRIC_INTERNAL` granted).
+ * `CAMERA` + `USE_BIOMETRIC_INTERNAL` granted; supports both shared `uid=1000` on HyperOS 3/4.0.5
+ * and dedicated SystemUI UIDs on Android 17 / HyperOS 4.0.8+).
  *
  * Why `com.android.systemui` is the canonical HyperOS execution host:
  * - On HyperOS 3 SELinux policy, `miui.face.FaceService` (`u:object_r:miui_face_service:s0`)
@@ -31,10 +125,11 @@ import io.github.hyperantipeep.xposed.engine.MiuiFaceAuthBackend
  *   wide-FoV multi-face verification.
  * - Heads-up and lockscreen controllers invoke this host directly in-process (zero IPC), while
  *   remote scopes (`com.android.incallui`) reach it through the SELinux-safe `system_server`
- *   relay registered via [AntiPeepProtocol.OP_REGISTER_ENGINE_HOST].
+ *   relay registered asynchronously via [AntiPeepProtocol.OP_REGISTER_ENGINE_HOST].
  */
 object SystemUiEngineHost {
     private val lock = Any()
+    private val registrationGate = BridgeRegistrationGate()
 
     @Volatile
     private var appContext: Context? = null
@@ -45,13 +140,8 @@ object SystemUiEngineHost {
     @Volatile
     private var engineHandler: Handler? = null
 
-    @Volatile
-    private var registeredWithBridge: Boolean = false
-
-    @Volatile
-    private var registerRetryCount: Int = 0
-
-    private const val MAX_REGISTER_RETRIES = 6
+    val isReadyAndRegistered: Boolean
+        get() = engine != null && registrationGate.isRegistered
 
     private val hostBinder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -72,14 +162,18 @@ object SystemUiEngineHost {
         }
         val existing = engine
         if (existing != null) {
-            registerWithBridgeIfNeeded()
+            if (!registrationGate.isRegistered) {
+                scheduleBridgeRegistrationIfNeeded()
+            }
             return existing
         }
         val ctx = appContext ?: return null
 
         synchronized(lock) {
             engine?.let {
-                registerWithBridgeIfNeeded()
+                if (!registrationGate.isRegistered) {
+                    scheduleBridgeRegistrationIfNeeded()
+                }
                 return it
             }
             val thread = HandlerThread("HyperAntiPeepEngine", Process.THREAD_PRIORITY_DEFAULT).apply {
@@ -101,10 +195,15 @@ object SystemUiEngineHost {
                 created.onConfigChanged(updated)
             }
             engine = created
-            ModuleLog.i("[SystemUI] AntiPeepEngine initialized in system_app (model=${Build.MODEL})")
-            registerWithBridgeIfNeeded()
+            ModuleLog.i("[SystemUI] AntiPeepEngine initialized in system_app (model=${Build.MODEL}, uid=${Process.myUid()})")
+            scheduleBridgeRegistrationIfNeeded()
             return created
         }
+    }
+
+    fun postBackground(action: () -> Unit): Boolean {
+        val handler = engineHandler ?: return false
+        return handler.post(action)
     }
 
     fun startLocalSession(
@@ -123,20 +222,45 @@ object SystemUiEngineHost {
         engine?.cancelSession(token, opPackageName)
     }
 
-    private fun registerWithBridgeIfNeeded() {
-        if (registeredWithBridge) return
-        val ok = AntiPeepBinderClient.registerEngineHost(hostBinder)
-        if (ok) {
-            registeredWithBridge = true
-            registerRetryCount = 0
-            ModuleLog.i("[SystemUI] Registered AntiPeepEngine host with system_server relay")
-            return
+    private fun scheduleBridgeRegistrationIfNeeded() {
+        val handler = engineHandler ?: return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!registrationGate.tryAcquire(nowMs)) return
+
+        val posted = handler.post {
+            val ok = AntiPeepBinderClient.registerEngineHost(hostBinder)
+            if (ok) {
+                registrationGate.onSucceeded()
+                ModuleLog.i("[SystemUI] Registered AntiPeepEngine host with system_server relay")
+                return@post
+            }
+            val failure = registrationGate.onFailed(SystemClock.elapsedRealtime())
+            if (failure.circuitOpened) {
+                if (failure.shouldLogWarning) {
+                    ModuleLog.w(
+                        "[SystemUI] Engine host registration failed ${failure.attemptNumber} times; " +
+                            "entering ${BridgeRegistrationGate.DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS}ms cooldown " +
+                            "(ensure system_server scope is active and rebooted)"
+                    )
+                }
+            } else {
+                val delayMs = failure.retryDelayMs ?: BridgeRegistrationGate.DEFAULT_BASE_RETRY_DELAY_MS
+                if (failure.shouldLogWarning) {
+                    ModuleLog.w(
+                        "[SystemUI] Engine host registration deferred (attempt=${failure.attemptNumber}, " +
+                            "retry=${delayMs}ms)"
+                    )
+                } else {
+                    ModuleLog.d(
+                        "[SystemUI] Engine host registration retry scheduled " +
+                            "(attempt=${failure.attemptNumber}, retry=${delayMs}ms)"
+                    )
+                }
+                handler.postDelayed({ scheduleBridgeRegistrationIfNeeded() }, delayMs)
+            }
         }
-        val attempt = ++registerRetryCount
-        if (attempt <= MAX_REGISTER_RETRIES) {
-            val delayMs = (1_000L shl (attempt - 1).coerceAtMost(3))
-            engineHandler?.postDelayed({ registerWithBridgeIfNeeded() }, delayMs)
-            ModuleLog.d("[SystemUI] Bridge host registration deferred (attempt=$attempt, retry=${delayMs}ms)")
+        if (!posted) {
+            registrationGate.onDispatchAborted()
         }
     }
 

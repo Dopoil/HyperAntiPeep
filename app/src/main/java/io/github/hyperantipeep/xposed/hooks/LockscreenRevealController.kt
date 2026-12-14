@@ -136,6 +136,12 @@ object LockscreenRevealController {
 
     fun captureContext(context: Context?) {
         if (context == null) return
+        if (contextRef != null &&
+            SystemUiEngineHost.isReadyAndRegistered &&
+            screenReceiverRegistered.get()
+        ) {
+            return
+        }
         if (contextRef == null) {
             val app = context.applicationContext ?: context
             contextRef = app

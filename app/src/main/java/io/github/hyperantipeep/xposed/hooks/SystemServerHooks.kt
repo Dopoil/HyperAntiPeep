@@ -2,6 +2,8 @@ package io.github.hyperantipeep.xposed.hooks
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -65,11 +67,17 @@ internal object HardwareAonProbePolicy {
 /**
  * Pure access-control matrix for the `system_server` Binder bridge.
  *
- * Privileged HyperOS scopes receive full engine control, while our companion UI app
- * (`io.github.dopoil.hyperantipeep`) is strictly confined to read-only diagnostic queries.
+ * - [CallerRole.SYSTEM_UI_HOST]: `SYSTEM_UID`/`ROOT_UID` or a verified system `com.android.systemui`
+ *   running under a dedicated non-shared UID (Android 17 / HyperOS 4.0.8+); allowed all operations
+ *   including [AntiPeepProtocol.OP_REGISTER_ENGINE_HOST].
+ * - [CallerRole.PRIVILEGED_SCOPE]: `PHONE_UID` or verified target system scopes (`InCallUI`,
+ *   `NotificationCenter`); allowed session/query operations but blocked from registering a host.
+ * - [CallerRole.DIAGNOSTIC_APP]: our companion UI app (`io.github.dopoil.hyperantipeep`), strictly
+ *   confined to read-only diagnostic queries.
  */
 internal object BridgeAccessPolicy {
     enum class CallerRole {
+        SYSTEM_UI_HOST,
         PRIVILEGED_SCOPE,
         DIAGNOSTIC_APP,
         UNAUTHORIZED,
@@ -83,10 +91,34 @@ internal object BridgeAccessPolicy {
 
     fun isOperationAllowed(role: CallerRole, op: Int): Boolean {
         return when (role) {
-            CallerRole.PRIVILEGED_SCOPE -> true
+            CallerRole.SYSTEM_UI_HOST -> true
+            CallerRole.PRIVILEGED_SCOPE -> op != AntiPeepProtocol.OP_REGISTER_ENGINE_HOST
             CallerRole.DIAGNOSTIC_APP -> isReadOnlyDiagnosticOp(op)
             CallerRole.UNAUTHORIZED -> false
         }
+    }
+
+    fun resolveRoleForPackages(
+        isSystemOrRootUid: Boolean,
+        isPhoneUid: Boolean,
+        packagesForUid: Array<String>?,
+        isSystemUiVerifiedSystemApp: Boolean,
+        allowedClientPackages: Set<String>,
+        systemUiPackage: String,
+        diagnosticAppPackage: String,
+    ): CallerRole {
+        if (isSystemOrRootUid) return CallerRole.SYSTEM_UI_HOST
+        if (packagesForUid?.any { it == systemUiPackage } == true && isSystemUiVerifiedSystemApp) {
+            return CallerRole.SYSTEM_UI_HOST
+        }
+        if (isPhoneUid) return CallerRole.PRIVILEGED_SCOPE
+        if (packagesForUid?.any { it in allowedClientPackages && it != systemUiPackage } == true) {
+            return CallerRole.PRIVILEGED_SCOPE
+        }
+        if (packagesForUid?.any { it == diagnosticAppPackage } == true) {
+            return CallerRole.DIAGNOSTIC_APP
+        }
+        return CallerRole.UNAUTHORIZED
     }
 }
 
@@ -162,6 +194,7 @@ object SystemServerHooks : ScopeHookHandler {
     private var engineHostUnlinkDeath: (() -> Unit)? = null
 
     private val hostLock = Any()
+    private val hostRegistrarUidCache = ConcurrentHashMap.newKeySet<Int>()
     private val authorizedUidCache = ConcurrentHashMap.newKeySet<Int>()
     private val diagnosticUidCache = ConcurrentHashMap.newKeySet<Int>()
     private val relayedSessions = ConcurrentHashMap<IBinder, RelayedSession>()
@@ -242,8 +275,8 @@ object SystemServerHooks : ScopeHookHandler {
             data.enforceInterface(AntiPeepProtocol.INTERFACE_DESCRIPTOR)
             val op = data.readInt()
             if (!BridgeAccessPolicy.isOperationAllowed(callerRole, op)) {
-                ModuleLog.w("[system_server] Rejected non-diagnostic op=$op from role=$callerRole uid=$callingUid")
-                reply?.writeException(SecurityException("HyperAntiPeep op=$op requires privileged scope caller"))
+                ModuleLog.w("[system_server] Rejected op=$op from role=$callerRole uid=$callingUid")
+                reply?.writeException(SecurityException("HyperAntiPeep op=$op not permitted for role=$callerRole"))
                 return true
             }
             when (op) {
@@ -252,15 +285,10 @@ object SystemServerHooks : ScopeHookHandler {
                     reply?.writeInt(1)
                 }
                 AntiPeepProtocol.OP_REGISTER_ENGINE_HOST -> {
-                    if (callingUid != Process.SYSTEM_UID && callingUid != Process.ROOT_UID) {
-                        ModuleLog.w("[system_server] Rejected host registration from uid=$callingUid")
-                        reply?.writeException(SecurityException("Only system_app may register engine host"))
-                    } else {
-                        val host = data.readStrongBinder()
-                        val registered = registerEngineHost(host)
-                        reply?.writeNoException()
-                        reply?.writeInt(if (registered) 1 else 0)
-                    }
+                    val host = data.readStrongBinder()
+                    val registered = registerEngineHost(host, callingUid)
+                    reply?.writeNoException()
+                    reply?.writeInt(if (registered) 1 else 0)
                 }
                 AntiPeepProtocol.OP_HAS_ENROLLED_FACES -> {
                     val userId = data.readInt()
@@ -324,8 +352,27 @@ object SystemServerHooks : ScopeHookHandler {
             uid == Process.ROOT_UID
     }
 
+    private fun isSystemOrRootUid(uid: Int): Boolean {
+        return uid == Process.SYSTEM_UID || uid == Process.ROOT_UID
+    }
+
+    private fun isVerifiedSystemPackage(pm: PackageManager, packageName: String): Boolean {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(packageName, 0)
+            }
+            (info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        }.getOrDefault(false)
+    }
+
     private fun resolveCallerRole(serviceObj: Any?, uid: Int): BridgeAccessPolicy.CallerRole {
-        if (isPrivilegedCallerUid(uid) || authorizedUidCache.contains(uid)) {
+        if (isSystemOrRootUid(uid) || hostRegistrarUidCache.contains(uid)) {
+            return BridgeAccessPolicy.CallerRole.SYSTEM_UI_HOST
+        }
+        if (uid == Process.PHONE_UID || authorizedUidCache.contains(uid)) {
             return BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE
         }
         if (diagnosticUidCache.contains(uid)) {
@@ -334,26 +381,41 @@ object SystemServerHooks : ScopeHookHandler {
         val ctx = resolveContext(serviceObj) ?: return BridgeAccessPolicy.CallerRole.UNAUTHORIZED
         val identity = Binder.clearCallingIdentity()
         return try {
-            val pkgs = runCatching { ctx.packageManager.getPackagesForUid(uid) }.getOrNull()
-            when {
-                pkgs?.any { it in ALLOWED_CLIENT_PACKAGES } == true -> {
-                    authorizedUidCache.add(uid)
-                    ModuleLog.i("[system_server] Authorized scope bridge caller uid=$uid pkgs=${pkgs.joinToString()}")
-                    BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE
+            val pm = ctx.packageManager
+            val pkgs = runCatching { pm.getPackagesForUid(uid) }.getOrNull()
+            val hasSystemUiPkg = pkgs?.any { it == TargetScope.SYSTEM_UI.packageName } == true
+            val verifiedSystemUi = hasSystemUiPkg && isVerifiedSystemPackage(pm, TargetScope.SYSTEM_UI.packageName)
+            val role = BridgeAccessPolicy.resolveRoleForPackages(
+                isSystemOrRootUid = false,
+                isPhoneUid = false,
+                packagesForUid = pkgs,
+                isSystemUiVerifiedSystemApp = verifiedSystemUi,
+                allowedClientPackages = ALLOWED_CLIENT_PACKAGES,
+                systemUiPackage = TargetScope.SYSTEM_UI.packageName,
+                diagnosticAppPackage = DIAGNOSTIC_APP_PACKAGE,
+            )
+            when (role) {
+                BridgeAccessPolicy.CallerRole.SYSTEM_UI_HOST -> {
+                    hostRegistrarUidCache.add(uid)
+                    ModuleLog.i("[system_server] Authorized SystemUI engine host caller uid=$uid pkgs=${pkgs?.joinToString()}")
                 }
-                pkgs?.any { it == DIAGNOSTIC_APP_PACKAGE } == true -> {
+                BridgeAccessPolicy.CallerRole.PRIVILEGED_SCOPE -> {
+                    authorizedUidCache.add(uid)
+                    ModuleLog.i("[system_server] Authorized scope bridge caller uid=$uid pkgs=${pkgs?.joinToString()}")
+                }
+                BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP -> {
                     diagnosticUidCache.add(uid)
                     ModuleLog.i("[system_server] Authorized read-only diagnostic caller uid=$uid")
-                    BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP
                 }
-                else -> BridgeAccessPolicy.CallerRole.UNAUTHORIZED
+                BridgeAccessPolicy.CallerRole.UNAUTHORIZED -> Unit
             }
+            role
         } finally {
             Binder.restoreCallingIdentity(identity)
         }
     }
 
-    private fun registerEngineHost(host: IBinder?): Boolean {
+    private fun registerEngineHost(host: IBinder?, callingUid: Int): Boolean {
         if (host == null) return false
         synchronized(hostLock) {
             engineHostUnlinkDeath?.invoke()
@@ -389,7 +451,7 @@ object SystemServerHooks : ScopeHookHandler {
                 }
             }.getOrNull()
             engineHostUnlinkDeath = linked
-            ModuleLog.i("[system_server] Registered SystemUI AntiPeepEngine host")
+            ModuleLog.i("[system_server] Registered SystemUI AntiPeepEngine host (uid=$callingUid)")
             return true
         }
     }
