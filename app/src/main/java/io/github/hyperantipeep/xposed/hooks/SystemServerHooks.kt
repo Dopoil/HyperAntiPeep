@@ -9,8 +9,13 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
+import android.os.SystemClock
 import io.github.hyperantipeep.BuildConfig
 import io.github.hyperantipeep.config.TargetScope
+import io.github.hyperantipeep.diagnostics.ConflictModuleInfo
+import io.github.hyperantipeep.diagnostics.DiagnosticConflictReport
+import io.github.hyperantipeep.diagnostics.LspModuleConflictDetector
+import io.github.hyperantipeep.diagnostics.RuntimeDiagnosticSignals
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.HookReport
 import io.github.hyperantipeep.xposed.ModuleLog
@@ -86,7 +91,8 @@ internal object BridgeAccessPolicy {
     fun isReadOnlyDiagnosticOp(op: Int): Boolean {
         return op == AntiPeepProtocol.OP_PING ||
             op == AntiPeepProtocol.OP_GET_HARDWARE_STATE ||
-            op == AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS
+            op == AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS ||
+            op == AntiPeepProtocol.OP_SCAN_CONFLICT_MODULES
     }
 
     fun isOperationAllowed(role: CallerRole, op: Int): Boolean {
@@ -166,6 +172,7 @@ object SystemServerHooks : ScopeHookHandler {
     )
     private const val DIAGNOSTIC_APP_PACKAGE = BuildConfig.APPLICATION_ID
     private const val PER_USER_UID_RANGE = 100_000
+    private const val CONFLICT_SCAN_CACHE_TTL_MS = 30_000L
 
     override val scope: TargetScope = TargetScope.SYSTEM
 
@@ -194,6 +201,12 @@ object SystemServerHooks : ScopeHookHandler {
     private var engineHostUnlinkDeath: (() -> Unit)? = null
 
     private val hostLock = Any()
+    private val conflictScanLock = Any()
+    private val conflictApkCache = ConcurrentHashMap<String, LspModuleConflictDetector.ApkScanCacheEntry>()
+    @Volatile
+    private var lastConflictScanAtMs: Long = 0L
+    @Volatile
+    private var cachedConflictModules: List<ConflictModuleInfo> = emptyList()
     private val hostRegistrarUidCache = ConcurrentHashMap.newKeySet<Int>()
     private val authorizedUidCache = ConcurrentHashMap.newKeySet<Int>()
     private val diagnosticUidCache = ConcurrentHashMap.newKeySet<Int>()
@@ -311,6 +324,12 @@ object SystemServerHooks : ScopeHookHandler {
                     val state = probeNativeAonHardware(serviceObj)
                     reply?.writeNoException()
                     reply?.writeInt(state)
+                }
+                AntiPeepProtocol.OP_SCAN_CONFLICT_MODULES -> {
+                    val forceRefresh = data.readInt() == 1
+                    val encoded = buildConflictDiagnosticReport(serviceObj, forceRefresh)
+                    reply?.writeNoException()
+                    reply?.writeString(encoded)
                 }
                 AntiPeepProtocol.OP_START_SESSION -> {
                     val clientToken = data.readStrongBinder()
@@ -497,6 +516,75 @@ object SystemServerHooks : ScopeHookHandler {
             Binder.restoreCallingIdentity(identity)
             data.recycle()
             reply.recycle()
+        }
+    }
+
+    private fun relayGetRuntimeDiagnostics(): RuntimeDiagnosticSignals {
+        val host = engineHostBinder ?: return RuntimeDiagnosticSignals.EMPTY
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            data.writeInterfaceToken(AntiPeepProtocol.ENGINE_HOST_DESCRIPTOR)
+            val ok = host.transact(AntiPeepProtocol.HOST_OP_GET_RUNTIME_DIAGNOSTICS, data, reply, 0)
+            if (!ok) return RuntimeDiagnosticSignals.EMPTY
+            reply.readException()
+            LspModuleConflictDetector.decodeRuntimeSignals(reply.readString())
+        } catch (tr: Throwable) {
+            ModuleLog.d("[system_server] relayGetRuntimeDiagnostics failed: ${tr.message}")
+            RuntimeDiagnosticSignals.EMPTY
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    private fun buildConflictDiagnosticReport(serviceObj: Any?, forceRefresh: Boolean): String {
+        val modules = scanConflictModulesCached(serviceObj, forceRefresh)
+        val runtimeSignals = relayGetRuntimeDiagnostics()
+        return LspModuleConflictDetector.encodeReport(
+            DiagnosticConflictReport(
+                modules = modules,
+                runtimeSignals = runtimeSignals,
+                scannedViaSystemBridge = true,
+            )
+        )
+    }
+
+    private fun scanConflictModulesCached(
+        serviceObj: Any?,
+        forceRefresh: Boolean,
+    ): List<ConflictModuleInfo> {
+        val now = SystemClock.elapsedRealtime()
+        if (!forceRefresh && lastConflictScanAtMs > 0L && now - lastConflictScanAtMs < CONFLICT_SCAN_CACHE_TTL_MS) {
+            return cachedConflictModules
+        }
+        val ctx = resolveContext(serviceObj) ?: return cachedConflictModules
+        return synchronized(conflictScanLock) {
+            val recheckNow = SystemClock.elapsedRealtime()
+            if (!forceRefresh &&
+                lastConflictScanAtMs > 0L &&
+                recheckNow - lastConflictScanAtMs < CONFLICT_SCAN_CACHE_TTL_MS
+            ) {
+                return@synchronized cachedConflictModules
+            }
+            val identity = Binder.clearCallingIdentity()
+            try {
+                val scanned = LspModuleConflictDetector.scanInstalledModules(
+                    context = ctx,
+                    selfPackageName = DIAGNOSTIC_APP_PACKAGE,
+                    apkCache = conflictApkCache,
+                )
+                cachedConflictModules = scanned
+                lastConflictScanAtMs = SystemClock.elapsedRealtime()
+                scanned
+            } catch (tr: Throwable) {
+                ModuleLog.w("[system_server] Conflict module scan failed: ${tr.message}")
+                cachedConflictModules
+            } finally {
+                Binder.restoreCallingIdentity(identity)
+            }
         }
     }
 

@@ -11,7 +11,7 @@ enum class TargetScope(
         packageName = "android",
         scopeKey = "system",
         displayName = "系统框架",
-        roleDescription = "提供跨进程安全 Binder 中继通道与原生硬件 AON 能力探测",
+        roleDescription = "提供跨进程安全 Binder 中继通道、冲突检测与硬件能力探测",
         required = true,
     ),
     SYSTEM_UI(

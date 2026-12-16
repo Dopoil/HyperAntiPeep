@@ -6,6 +6,8 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Parcel
+import io.github.hyperantipeep.diagnostics.DiagnosticConflictReport
+import io.github.hyperantipeep.diagnostics.LspModuleConflictDetector
 import io.github.hyperantipeep.xposed.ModuleLog
 
 interface AntiPeepClientCallback {
@@ -280,6 +282,35 @@ object AntiPeepBinderClient {
             reply.readInt()
         } catch (_: Throwable) {
             AntiPeepProtocol.FACE_DIAG_UNKNOWN
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    fun scanConflictDiagnostics(
+        context: Context? = null,
+        forceRefresh: Boolean = false,
+    ): DiagnosticConflictReport? {
+        val remote = getCarrierBinder(
+            context = context,
+            requireVerifiedPing = true,
+        ) ?: return null
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(AntiPeepProtocol.INTERFACE_DESCRIPTOR)
+            data.writeInt(AntiPeepProtocol.OP_SCAN_CONFLICT_MODULES)
+            data.writeInt(if (forceRefresh) 1 else 0)
+            val ok = remote.transact(AntiPeepProtocol.BRIDGE_TX_CODE, data, reply, 0)
+            if (!ok) return null
+            reply.readException()
+            LspModuleConflictDetector.decodeReport(
+                raw = reply.readString(),
+                scannedViaSystemBridge = true,
+            )
+        } catch (_: Throwable) {
+            null
         } finally {
             data.recycle()
             reply.recycle()

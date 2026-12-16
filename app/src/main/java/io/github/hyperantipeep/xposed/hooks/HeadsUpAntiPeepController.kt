@@ -13,7 +13,8 @@ import android.os.Message
 import android.os.SystemClock
 import android.provider.Settings
 import io.github.hyperantipeep.config.ConfigSnapshot
-import io.github.hyperantipeep.config.DetectionBackendMode
+import io.github.hyperantipeep.diagnostics.LspModuleConflictDetector
+import io.github.hyperantipeep.diagnostics.RuntimeDiagnosticSignals
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
 import io.github.hyperantipeep.xposed.RemoteConfigClient
@@ -22,12 +23,7 @@ import io.github.hyperantipeep.xposed.engine.AntiPeepProtocol
 import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
-
-internal enum class BackendDecision {
-    USE_CUSTOM_ENGINE,
-    USE_NATIVE_AON,
-    DISABLED,
-}
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure decision logic for HyperOS heads-up anti-peep so all branching is directly unit-tested.
@@ -39,19 +35,8 @@ internal object HeadsUpAntiPeepPolicy {
     const val AON_RESULT_FACE_COUNT_INDEX = 6
     const val FLAG_CONTENT_VIEW_PUBLIC = 8
 
-    fun resolveBackend(config: ConfigSnapshot, hardwareState: Int): BackendDecision {
-        if (!config.masterEnabled) return BackendDecision.DISABLED
-        return when (config.backendMode) {
-            DetectionBackendMode.FORCE_2D_FACE -> BackendDecision.USE_CUSTOM_ENGINE
-            DetectionBackendMode.NATIVE_AON_ONLY -> BackendDecision.USE_NATIVE_AON
-            DetectionBackendMode.AUTO -> {
-                if (hardwareState == AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT) {
-                    BackendDecision.USE_NATIVE_AON
-                } else {
-                    BackendDecision.USE_CUSTOM_ENGINE
-                }
-            }
-        }
+    fun isHeadsUpProtectionActive(config: ConfigSnapshot): Boolean {
+        return config.masterEnabled && config.headsUpEnabled
     }
 
     /**
@@ -92,9 +77,9 @@ internal object HeadsUpAntiPeepPolicy {
 
 /**
  * Runtime coordinator inside `com.android.systemui` that bridges HyperOS's native heads-up
- * AON pipeline (`MiAONManager` / `HeadsUpSensitiveManager` / `BaseHeadsUpManager` /
+ * sensitivity pipeline (`MiAONManager` / `HeadsUpSensitiveManager` / `BaseHeadsUpManager` /
  * `SensitiveContentCoordinatorImpl` / `MiuiExpandableNotificationRow`) to our unified
- * `system_server` [AntiPeepBinderClient].
+ * 2D face + YuNet [SystemUiEngineHost].
  *
  * Key properties:
  * - Fail-closed on initial arrival (content stays redacted until owner is verified alone).
@@ -107,7 +92,6 @@ object HeadsUpAntiPeepController {
     private const val DISMISS_CLEANUP_DELAY_MS = 550L
     private const val MAX_TRACKED_ENTRY_AGE_MS = 35_000L
     private const val STALE_SWEEP_INTERVAL_MS = 10_000L
-    private const val HARDWARE_PROBE_RETRY_COOLDOWN_MS = 5_000L
     private const val OP_PACKAGE = "com.android.systemui"
 
     private class TrackedHeadsUpEntry(
@@ -135,16 +119,13 @@ object HeadsUpAntiPeepController {
     private var sensitiveCoordinatorRef: Any? = null
 
     @Volatile
-    private var cachedHardwareState: Int = AntiPeepProtocol.HW_STATE_UNKNOWN
-
-    @Volatile
-    private var lastHardwareProbeFailAtMs: Long = 0L
-
-    @Volatile
-    private var hardwarePrewarmRequested: Boolean = false
-
-    @Volatile
     private var initializedDefaultSetting: Boolean = false
+
+    // Lightweight lock-free runtime self-diagnostic counters (read-only via SystemUI engine host)
+    private val imFocusSkipCounter = AtomicInteger(0)
+    @Volatile
+    private var lastImFocusSkippedPackage: String = ""
+    private val nativeSwitchOffSkipCounter = AtomicInteger(0)
 
     // Main-thread guarded state
     private val activeHeadsUpEntries = LinkedHashMap<String, TrackedHeadsUpEntry>()
@@ -153,7 +134,7 @@ object HeadsUpAntiPeepController {
     private var pendingUserIdHint: Int = 0
     private var latestShouldHide: Boolean? = null
 
-    // Cached reflection methods
+    // Cached reflection method
     @Volatile
     private var invalidateListMethod: Method? = null
 
@@ -181,37 +162,8 @@ object HeadsUpAntiPeepController {
         }
     }
 
-    fun shouldUseCustomBackend(): Boolean {
-        val cfg = RemoteConfigClient.current
-        val hw = resolveHardwareState()
-        return HeadsUpAntiPeepPolicy.resolveBackend(cfg, hw) == BackendDecision.USE_CUSTOM_ENGINE
-    }
-
-    private fun resolveHardwareState(): Int {
-        val existing = cachedHardwareState
-        if (existing != AntiPeepProtocol.HW_STATE_UNKNOWN) return existing
-        val now = SystemClock.elapsedRealtime()
-        val lastFail = lastHardwareProbeFailAtMs
-        if (lastFail > 0L && now - lastFail < HARDWARE_PROBE_RETRY_COOLDOWN_MS) {
-            return AntiPeepProtocol.HW_STATE_UNKNOWN
-        }
-        val probed = AntiPeepBinderClient.getHardwareState()
-        if (probed != AntiPeepProtocol.HW_STATE_UNKNOWN) {
-            cachedHardwareState = probed
-            lastHardwareProbeFailAtMs = 0L
-            ModuleLog.i("[SystemUI] Hardware AON state resolved: $probed")
-        } else {
-            lastHardwareProbeFailAtMs = now
-        }
-        return probed
-    }
-
-    private fun prewarmHardwareStateAsync() {
-        if (hardwarePrewarmRequested || cachedHardwareState != AntiPeepProtocol.HW_STATE_UNKNOWN) return
-        hardwarePrewarmRequested = true
-        SystemUiEngineHost.postBackground {
-            resolveHardwareState()
-        }
+    private fun isHeadsUpActive(config: ConfigSnapshot = RemoteConfigClient.current): Boolean {
+        return HeadsUpAntiPeepPolicy.isHeadsUpProtectionActive(config)
     }
 
     fun captureContext(context: Context?) {
@@ -231,7 +183,6 @@ object HeadsUpAntiPeepController {
         }
         SystemUiEngineHost.ensureStarted(contextRef)
         registerScreenOffReceiverIfNeeded()
-        prewarmHardwareStateAsync()
     }
 
     private fun registerScreenOffReceiverIfNeeded() {
@@ -268,27 +219,30 @@ object HeadsUpAntiPeepController {
     fun onMiAonBind(aonManager: Any): Boolean {
         miAonManagerRef = aonManager
         captureContext(HookRegistry.getFieldValue(aonManager, "context") as? Context)
-        if (!shouldUseCustomBackend()) return false
-
         HookRegistry.setFieldValue(aonManager, "serviceConnected", true)
         HookRegistry.setFieldValue(aonManager, "aonServiceRebindTimes", 0)
         ensureNativeSettingInitialized(aonManager)
-        ModuleLog.i("[SystemUI] MiAONManager bound to unified HyperAntiPeep engine")
+        ModuleLog.i("[SystemUI] MiAONManager bound to unified 2D Face + YuNet engine")
         return true
     }
 
     fun onHeadsUpSensitiveManagerSeen(manager: Any) {
         headsUpSensitiveManagerRef = manager
         captureContext(HookRegistry.getFieldValue(manager, "context") as? Context)
+        val aon = HookRegistry.getFieldValue(manager, "aonManager")
+        if (aon != null) {
+            miAonManagerRef = aon
+        }
         ensureNativeSettingInitialized(manager)
     }
 
-    fun evaluateShouldApplyAon(manager: Any, entry: Any?): Boolean? {
+    fun evaluateShouldApplyAon(manager: Any, entry: Any?): Boolean {
         onHeadsUpSensitiveManagerSeen(manager)
-        if (!shouldUseCustomBackend()) return null
-        if (entry == null) return false
-
         val cfg = RemoteConfigClient.currentFresh()
+        if (!isHeadsUpActive(cfg) || entry == null) {
+            return false
+        }
+
         val context = (HookRegistry.getFieldValue(manager, "context") as? Context) ?: contextRef
         val nativeSetting = readNativeSetting(context)
 
@@ -309,6 +263,14 @@ object HeadsUpAntiPeepController {
             hasProgressBar = hasProgress,
             nativeSettingValue = nativeSetting,
         )
+        recordRuntimeSkipObservation(
+            config = cfg,
+            packageName = pkg,
+            eligible = eligible,
+            isKeyguardShowing = isKeyguardShowing,
+            isFocusNotification = isFocus,
+            nativeSettingValue = nativeSetting,
+        )
         if (eligible && context != null) {
             // Keep HyperOS's cached boolean aligned so internal checks stay consistent
             HookRegistry.setFieldValue(manager, "isFeatureOnSettings", true)
@@ -316,17 +278,46 @@ object HeadsUpAntiPeepController {
         return eligible
     }
 
+    private fun recordRuntimeSkipObservation(
+        config: ConfigSnapshot,
+        packageName: String?,
+        eligible: Boolean,
+        isKeyguardShowing: Boolean,
+        isFocusNotification: Boolean,
+        nativeSettingValue: Int,
+    ) {
+        if (nativeSettingValue == 1) {
+            nativeSwitchOffSkipCounter.set(0)
+        }
+        if (eligible || isKeyguardShowing || !config.shouldProtectHeadsUpPackage(packageName)) return
+        if (nativeSettingValue == 0) {
+            nativeSwitchOffSkipCounter.incrementAndGet()
+            return
+        }
+        if (isFocusNotification && LspModuleConflictDetector.isKnownImPackage(packageName)) {
+            lastImFocusSkippedPackage = packageName.orEmpty()
+            imFocusSkipCounter.incrementAndGet()
+        }
+    }
+
+    fun snapshotRuntimeDiagnostics(): RuntimeDiagnosticSignals {
+        return RuntimeDiagnosticSignals(
+            imFocusSkipCount = imFocusSkipCounter.get(),
+            lastImFocusPackage = lastImFocusSkippedPackage,
+            nativeSwitchOffSkipCount = nativeSwitchOffSkipCounter.get(),
+        )
+    }
+
     fun shouldEnsurePublicContentView(entry: Any?): Boolean {
-        if (!shouldUseCustomBackend()) return false
         val cfg = RemoteConfigClient.currentFresh()
-        if (!cfg.masterEnabled || !cfg.headsUpEnabled) return false
+        if (!isHeadsUpActive(cfg)) return false
         val pkg = NotificationCompatExtractor.extractPackageName(entry) ?: return false
         return cfg.shouldProtectHeadsUpPackage(pkg)
     }
 
     fun onRequestAonResult(manager: Any, entry: Any?) {
         onHeadsUpSensitiveManagerSeen(manager)
-        if (!shouldUseCustomBackend()) return
+        if (!isHeadsUpActive()) return
         val userId = NotificationCompatExtractor.extractUserId(entry)
         runOnMain {
             pendingUserIdHint = userId
@@ -337,12 +328,19 @@ object HeadsUpAntiPeepController {
      * HyperOS 4 R8-inlined takeover for `HeadsUpSensitiveManager.requestAonResult(NotificationEntry)`
      * when `MiAONManager.startAONFaceCheck()` is absent (inlined directly into `requestAonResult`).
      *
-     * @return `true` when handled by our custom anti-peep engine (caller short-circuits native
-     *   `IMiAON.registerListener` / `dispatchFaceCheckFailed`), `false` to proceed with native AON.
+     * Always short-circuits native `IMiAON.registerListener` / `dispatchFaceCheckFailed` so heads-up
+     * notifications run strictly on our unified 2D face + YuNet engine (or fail open when disabled).
      */
     fun onInlinedRequestAonResult(manager: Any, entry: Any?): Boolean {
         onHeadsUpSensitiveManagerSeen(manager)
-        if (!shouldUseCustomBackend()) return false
+        val cfg = RemoteConfigClient.currentFresh()
+        if (!isHeadsUpActive(cfg)) {
+            runOnMain {
+                HookRegistry.setFieldValue(manager, "shouldHide", java.lang.Boolean.FALSE)
+                dispatchSyntheticResultToMiAonLocked(shouldHide = false)
+            }
+            return true
+        }
 
         val userId = NotificationCompatExtractor.extractUserId(entry)
         val aonManager = HookRegistry.getFieldValue(manager, "aonManager") ?: miAonManagerRef
@@ -400,8 +398,6 @@ object HeadsUpAntiPeepController {
      */
     fun onInlinedUnregisterAonListener(manager: Any): Boolean {
         onHeadsUpSensitiveManagerSeen(manager)
-        if (!shouldUseCustomBackend()) return false
-
         val aonManager = HookRegistry.getFieldValue(manager, "aonManager") ?: miAonManagerRef
         if (aonManager != null) {
             miAonManagerRef = aonManager
@@ -409,7 +405,7 @@ object HeadsUpAntiPeepController {
         val listener = HookRegistry.getFieldValue(manager, "aonResultListener")
 
         runOnMain {
-            if (activeHeadsUpEntries.isEmpty()) {
+            if (!isHeadsUpActive() || activeHeadsUpEntries.isEmpty()) {
                 if (aonManager != null && listener != null) {
                     @Suppress("UNCHECKED_CAST")
                     val listeners = HookRegistry.getFieldValue(aonManager, "mAONResultListeners") as? MutableSet<Any>
@@ -443,7 +439,16 @@ object HeadsUpAntiPeepController {
 
     fun onStartAonFaceCheck(aonManager: Any): Boolean {
         miAonManagerRef = aonManager
-        if (!shouldUseCustomBackend()) return false
+        val cfg = RemoteConfigClient.currentFresh()
+        if (!isHeadsUpActive(cfg)) {
+            runOnMain {
+                headsUpSensitiveManagerRef?.let { mgr ->
+                    HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.FALSE)
+                }
+                dispatchSyntheticResultToMiAonLocked(shouldHide = false)
+            }
+            return true
+        }
 
         HookRegistry.setFieldValue(aonManager, "serviceConnected", true)
         HookRegistry.setFieldValue(aonManager, "startTime", System.currentTimeMillis())
@@ -467,10 +472,8 @@ object HeadsUpAntiPeepController {
 
     fun onEndAonFaceCheck(aonManager: Any): Boolean {
         miAonManagerRef = aonManager
-        if (!shouldUseCustomBackend()) return false
-
         runOnMain {
-            if (activeHeadsUpEntries.isEmpty()) {
+            if (!isHeadsUpActive() || activeHeadsUpEntries.isEmpty()) {
                 stopSessionLocked("endAONFaceCheck_idle")
                 HookRegistry.setFieldValue(aonManager, "faceCheckListenerRegistered", false)
                 HookRegistry.setFieldValue(aonManager, "startTime", 0L)
@@ -490,16 +493,16 @@ object HeadsUpAntiPeepController {
      * banner is still displayed so real-time anti-peep stays active for the full banner duration.
      */
     fun shouldSuppressPurgeRunnable(): Boolean {
-        if (!shouldUseCustomBackend()) return false
+        if (!isHeadsUpActive()) return false
         return activeHeadsUpEntries.isNotEmpty()
     }
 
     fun onHeadsUpShown(rawEntry: Any?) {
-        if (rawEntry == null || !shouldUseCustomBackend()) return
+        if (rawEntry == null || !isHeadsUpActive()) return
         val entry = NotificationCompatExtractor.unwrapEntry(rawEntry) ?: rawEntry
         val manager = headsUpSensitiveManagerRef
         val eligible = if (manager != null) {
-            evaluateShouldApplyAon(manager, entry) == true
+            evaluateShouldApplyAon(manager, entry)
         } else {
             // Standalone fallback if HeadsUpSensitiveManager is renamed or absent on future HyperOS/Android
             val cfg = RemoteConfigClient.currentFresh()
@@ -761,18 +764,37 @@ object HeadsUpAntiPeepController {
     }
 
     private fun onLiveConfigChanged(updated: ConfigSnapshot) {
-        if (!updated.masterEnabled || !updated.headsUpEnabled) {
-            stopSessionLocked("config_disabled")
-            mainHandler.removeCallbacks(staleSweepRunnable)
-            if (activeHeadsUpEntries.isNotEmpty()) {
-                for (tracked in activeHeadsUpEntries.values) {
-                    val entry = tracked.entryRef.get() ?: continue
-                    applyHideStateToEntryLocked(entry, shouldHide = false, animated = true)
-                }
-                activeHeadsUpEntries.clear()
-                requestSensitivePipelineInvalidation()
+        if (!isHeadsUpActive(updated)) {
+            if (activeHeadsUpEntries.isNotEmpty() || activeSessionToken != null || latestShouldHide != null) {
+                tearDownCustomHeadsUpStateLocked("config_disabled")
             }
-            latestShouldHide = null
+        } else {
+            miAonManagerRef?.let { aon ->
+                HookRegistry.setFieldValue(aon, "serviceConnected", true)
+                HookRegistry.setFieldValue(aon, "aonServiceRebindTimes", 0)
+            }
+        }
+    }
+
+    private fun tearDownCustomHeadsUpStateLocked(reason: String) {
+        stopSessionLocked(reason)
+        mainHandler.removeCallbacks(staleSweepRunnable)
+        if (activeHeadsUpEntries.isNotEmpty()) {
+            for (tracked in activeHeadsUpEntries.values) {
+                val entry = tracked.entryRef.get() ?: continue
+                applyHideStateToEntryLocked(entry, shouldHide = false, animated = true)
+            }
+            activeHeadsUpEntries.clear()
+            requestSensitivePipelineInvalidation()
+        }
+        latestShouldHide = null
+        headsUpSensitiveManagerRef?.let { mgr ->
+            HookRegistry.setFieldValue(mgr, "shouldHide", null)
+        }
+        miAonManagerRef?.let { aon ->
+            HookRegistry.setFieldValue(aon, "faceCheckListenerRegistered", false)
+            HookRegistry.setFieldValue(aon, "startTime", 0L)
+            HookRegistry.setFieldValue(aon, "resultTime", Long.MAX_VALUE)
         }
     }
 

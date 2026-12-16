@@ -244,7 +244,12 @@ object XposedServiceManager {
             AntiPeepConfig.INITIAL_TIMEOUT_RANGE.first,
             AntiPeepConfig.INITIAL_TIMEOUT_RANGE.last,
         )
+        val lockscreenAuthTimeout = snapshot.lockscreenAuthTimeoutMs.coerceIn(
+            AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.first,
+            AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.last,
+        )
         return snapshot.copy(
+            lockscreenAuthTimeoutMs = lockscreenAuthTimeout,
             recheckIntervalMs = recheck,
             backoffMaxMs = backoffMax,
             hideGraceMs = hideGrace,

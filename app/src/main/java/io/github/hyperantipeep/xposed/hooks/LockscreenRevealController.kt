@@ -10,7 +10,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.MotionEvent
+import io.github.hyperantipeep.config.AntiPeepConfig
 import io.github.hyperantipeep.config.ConfigSnapshot
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
@@ -39,6 +42,15 @@ object LockscreenRevealController {
     private const val SETTING_FACE_UNLOCK_LOCKSCREEN_TYPO = "face_unlcok_apply_for_lock"
     private const val SETTING_FACE_UNLOCK_LOCKSCREEN_STD = "face_unlock_apply_for_lock"
     private const val REDACTION_TYPE_NONE = LockscreenRevealStateMachine.REDACTION_TYPE_NONE
+    private const val TOUCH_RETRY_DEBOUNCE_MS = 180L
+
+    /**
+     * Lock-free O(1) fast-path flag checked by `NotificationShadeWindowView.dispatchTouchEvent`.
+     * False 99.99% of the time so normal 120Hz touch dispatch incurs only a single volatile read.
+     */
+    @Volatile
+    var isAwaitingTimedOutRetry: Boolean = false
+        private set
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val stateMachine = LockscreenRevealStateMachine()
@@ -80,6 +92,7 @@ object LockscreenRevealController {
 
     // Main-thread guarded runtime state
     private val eligibleEntries = LinkedHashMap<String, WeakReference<Any>>()
+    private val timedOutEntryPostTimes = LinkedHashMap<String, Long>()
     private var passBuffer: LinkedHashMap<String, WeakReference<Any>>? = null
     private var activeSessionToken: Binder? = null
     private var activeUserId: Int = 0
@@ -88,8 +101,13 @@ object LockscreenRevealController {
     private var interactiveOverride: Boolean? = null
 
     private val timeoutRunnable = Runnable {
+        val timeoutMs = RemoteConfigClient.current.lockscreenAuthTimeoutMs
         val transition = stateMachine.onAuthTimeout()
-        applyTransitionLocked(transition, reason = "lockscreen_5s_timeout")
+        applyTransitionLocked(transition, reason = "lockscreen_timeout(${timeoutMs}ms)")
+    }
+
+    private val touchRetryRunnable = Runnable {
+        retryFromTimedOutLocked("lockscreen_touch")
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -97,6 +115,7 @@ object LockscreenRevealController {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     mainHandler.post {
+                        mainHandler.removeCallbacks(touchRetryRunnable)
                         interactiveOverride = false
                         val transition = stateMachine.onScreenOff()
                         applyTransitionLocked(transition, reason = "screen_off")
@@ -209,6 +228,19 @@ object LockscreenRevealController {
         }
     }
 
+    /**
+     * Called from the SystemUI shade window touch hook ONLY when [isAwaitingTimedOutRetry] is true.
+     * Debounces `ACTION_DOWN` by [TOUCH_RETRY_DEBOUNCE_MS] (180ms) so double-tap-to-sleep cleanly
+     * cancels before waking the front camera, while picking up and touching a dimming lockscreen
+     * immediately restarts verification.
+     */
+    fun onLockscreenTouchEvent(event: MotionEvent?) {
+        if (!isAwaitingTimedOutRetry) return
+        if (event == null || event.actionMasked != MotionEvent.ACTION_DOWN) return
+        mainHandler.removeCallbacks(touchRetryRunnable)
+        mainHandler.postDelayed(touchRetryRunnable, TOUCH_RETRY_DEBOUNCE_MS)
+    }
+
     fun enterInflation() {
         inflationDepth.set((inflationDepth.get() ?: 0) + 1)
     }
@@ -313,33 +345,67 @@ object LockscreenRevealController {
         }
     }
 
-    private fun evaluateEnvironmentLocked(reason: String) {
+    private fun buildCurrentEnvironmentLocked(): LockscreenRevealStateMachine.Environment {
         pruneDeadEligibleEntriesLocked()
         val cfg = RemoteConfigClient.currentFresh()
-        val showing = resolveKeyguardShowing()
-        val occluded = resolveKeyguardOccluded()
-        val interactive = resolveInteractive()
-        val dozing = resolveDozing()
-        val nativeFaceUnlock = isNativeLockscreenFaceUnlockEnabled()
-        val hasEligible = eligibleEntries.isNotEmpty()
-
-        val env = LockscreenRevealStateMachine.Environment(
-            keyguardShowing = showing,
-            keyguardOccluded = occluded,
-            interactive = interactive,
-            dozing = dozing,
-            hasEligibleRedactedNotifs = hasEligible,
-            nativeFaceUnlockActive = nativeFaceUnlock,
+        return LockscreenRevealStateMachine.Environment(
+            keyguardShowing = resolveKeyguardShowing(),
+            keyguardOccluded = resolveKeyguardOccluded(),
+            interactive = resolveInteractive(),
+            dozing = resolveDozing(),
+            hasEligibleRedactedNotifs = eligibleEntries.isNotEmpty(),
+            nativeFaceUnlockActive = isNativeLockscreenFaceUnlockEnabled(),
             config = cfg,
         )
+    }
+
+    private fun evaluateEnvironmentLocked(reason: String) {
+        val env = buildCurrentEnvironmentLocked()
         val transition = stateMachine.onEnvironmentChanged(env)
         applyTransitionLocked(transition, reason)
+
+        if (stateMachine.state == LockscreenRevealStateMachine.State.TIMED_OUT &&
+            env.hasEligibleRedactedNotifs
+        ) {
+            val currentPostTimes = snapshotEligiblePostTimesLocked()
+            if (LockscreenRevealStateMachine.hasNewOrUpdatedEntry(timedOutEntryPostTimes, currentPostTimes)) {
+                val retryTransition = stateMachine.onTimedOutRetry(env, SystemClock.elapsedRealtime())
+                applyTransitionLocked(retryTransition, reason = "new_notification:$reason")
+            }
+        }
+    }
+
+    private fun retryFromTimedOutLocked(reason: String) {
+        if (stateMachine.state != LockscreenRevealStateMachine.State.TIMED_OUT) return
+        val env = buildCurrentEnvironmentLocked()
+        val transition = stateMachine.onTimedOutRetry(env, SystemClock.elapsedRealtime())
+        applyTransitionLocked(transition, reason)
+    }
+
+    private fun snapshotEligiblePostTimesLocked(): Map<String, Long> {
+        val result = LinkedHashMap<String, Long>(eligibleEntries.size)
+        for ((key, ref) in eligibleEntries) {
+            val entry = ref.get() ?: continue
+            result[key] = NotificationCompatExtractor.extractPostTime(entry)
+        }
+        return result
     }
 
     private fun applyTransitionLocked(
         transition: LockscreenRevealStateMachine.Transition,
         reason: String,
     ) {
+        isAwaitingTimedOutRetry = (transition.newState == LockscreenRevealStateMachine.State.TIMED_OUT)
+        if (transition.newState == LockscreenRevealStateMachine.State.TIMED_OUT) {
+            if (transition.previousState != LockscreenRevealStateMachine.State.TIMED_OUT) {
+                timedOutEntryPostTimes.clear()
+                timedOutEntryPostTimes.putAll(snapshotEligiblePostTimesLocked())
+            }
+        } else {
+            timedOutEntryPostTimes.clear()
+            mainHandler.removeCallbacks(touchRetryRunnable)
+        }
+
         if (transition.cancelTimeoutWatchdog) {
             mainHandler.removeCallbacks(timeoutRunnable)
         }
@@ -350,8 +416,13 @@ object LockscreenRevealController {
             startSessionLocked(activeUserId)
         }
         if (transition.armTimeoutWatchdog) {
+            val timeoutMs = RemoteConfigClient.current.lockscreenAuthTimeoutMs
+                .coerceIn(
+                    AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.first,
+                    AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.last,
+                ).toLong()
             mainHandler.removeCallbacks(timeoutRunnable)
-            mainHandler.postDelayed(timeoutRunnable, AntiPeepProtocol.LOCKSCREEN_AUTH_TIMEOUT_MS)
+            mainHandler.postDelayed(timeoutRunnable, timeoutMs)
         }
         if (transition.revealChanged) {
             if (transition.instantHide) {

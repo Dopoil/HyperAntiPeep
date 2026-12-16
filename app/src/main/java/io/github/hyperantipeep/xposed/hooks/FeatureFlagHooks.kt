@@ -1,7 +1,6 @@
 package io.github.hyperantipeep.xposed.hooks
 
 import io.github.hyperantipeep.config.ConfigSnapshot
-import io.github.hyperantipeep.config.DetectionBackendMode
 import io.github.hyperantipeep.xposed.HookRegistry
 import io.github.hyperantipeep.xposed.ModuleLog
 import io.github.hyperantipeep.xposed.RemoteConfigClient
@@ -27,7 +26,6 @@ object FeatureFlagHooks {
     ): Boolean {
         if (featureKey != FEATURE_MULTIPLE_FACES_AON) return false
         if (!config.masterEnabled) return false
-        if (config.backendMode == DetectionBackendMode.NATIVE_AON_ONLY) return false
         return allowWhenHeadsUpOff || config.headsUpEnabled
     }
 

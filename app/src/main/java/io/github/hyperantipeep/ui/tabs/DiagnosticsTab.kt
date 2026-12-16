@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +57,9 @@ import io.github.hyperantipeep.data.HyperOsDiagnostics
 import io.github.hyperantipeep.data.HyperOsEnvironmentSnapshot
 import io.github.hyperantipeep.data.LockscreenFaceUnlockConflictState
 import io.github.hyperantipeep.data.LockscreenNotificationPolicy
+import io.github.hyperantipeep.diagnostics.ConflictModuleInfo
+import io.github.hyperantipeep.diagnostics.ConflictSeverity
+import io.github.hyperantipeep.diagnostics.DiagnosticConflictReport
 import io.github.hyperantipeep.service.RunningTargetInfo
 import io.github.hyperantipeep.service.XposedServiceState
 import io.github.hyperantipeep.ui.components.ActionPreferenceRow
@@ -86,7 +90,7 @@ fun DiagnosticsTab(
             onDismissRequest = { showResetDialog = false },
             title = { Text("恢复默认配置？") },
             text = {
-                Text("将重置全部功能开关、识别后端模式、调优滑块与分应用过滤名单，但不会改变 LSPosed 中的作用域勾选。")
+                Text("将重置全部功能开关、调优滑块与分应用过滤名单，但不会改变 LSPosed 中的作用域勾选。")
             },
             confirmButton = {
                 TextButton(
@@ -297,22 +301,22 @@ fun DiagnosticsTab(
 
                 val (aonSub, aonBadge, aonTone) = when (envSnapshot.hardwareAonStatus) {
                     HardwareAonStatus.NATIVE_AON_PRESENT -> Triple(
-                        "检测到原生硬件 AON 且系统原厂开放通知防偷窥，可在总览按需切换「自动协同」或「仅原生 AON」",
-                        "支持 AON",
+                        "检测到本机配备原生硬件 AON 且系统已声明相关特性；本模块统一采用 2D 人脸 + YuNet 引擎以提供完整防偷窥功能",
+                        "具备 AON",
                         BadgeTone.POSITIVE,
                     )
                     HardwareAonStatus.FACE_2D_ONLY -> Triple(
-                        "当前机型未启用原生通知 AON，将由本模块 2D 人脸与端侧多人脸引擎统一接管",
-                        "2D 引擎",
+                        "当前机型未配备或未启用原生通知 AON 硬件，本模块采用 2D 人脸与端侧 YuNet 引擎提供防护",
+                        "纯 2D 机型",
                         BadgeTone.NEUTRAL,
                     )
                     HardwareAonStatus.HARDWARE_AON_UNVERIFIED -> Triple(
-                        "检测到硬件 AON 组件，激活模块并重启后将进一步核验原厂通知防偷窥开关支持",
+                        "检测到本机存在 AON 系统组件，激活模块并重启后将进一步核验硬件与系统特性状态",
                         "待核验",
                         BadgeTone.NEUTRAL,
                     )
                     HardwareAonStatus.UNKNOWN -> Triple(
-                        "尚未连接系统框架桥接，激活模块并重启后可读取硬件 AON 能力探测结果",
+                        "尚未连接系统框架桥接，激活模块并重启后可读取本机硬件 AON 能力探测结果",
                         "待检测",
                         BadgeTone.NEUTRAL,
                     )
@@ -411,6 +415,21 @@ fun DiagnosticsTab(
                     badgeText = lockPrivBadge,
                     badgeTone = lockPrivTone,
                 )
+
+                val showNativeSwitchRuntimeAlert =
+                    envSnapshot.conflictReport.runtimeSignals.hasNativeSwitchOffSkips &&
+                        envSnapshot.nativeHeadsUpSwitchState == 0
+                val showConflictRiskSection =
+                    envSnapshot.conflictReport.modules.isNotEmpty() ||
+                        envSnapshot.conflictReport.runtimeSignals.hasImFocusAnomaly ||
+                        showNativeSwitchRuntimeAlert
+                if (showConflictRiskSection) {
+                    CardDivider()
+                    ConflictRiskSection(
+                        report = envSnapshot.conflictReport,
+                        showNativeSwitchRuntimeAlert = showNativeSwitchRuntimeAlert,
+                    )
+                }
             }
         }
 
@@ -530,6 +549,170 @@ private enum class BadgeTone {
     WARNING,
     ERROR,
     NEUTRAL,
+}
+
+@Composable
+private fun ConflictRiskSection(
+    report: DiagnosticConflictReport,
+    showNativeSwitchRuntimeAlert: Boolean,
+) {
+    val runtime = report.runtimeSignals
+    val totalCount = report.modules.size +
+        (if (runtime.hasImFocusAnomaly) 1 else 0) +
+        (if (showNativeSwitchRuntimeAlert) 1 else 0)
+    val hasHighRisk = report.modules.any { it.severity == ConflictSeverity.HIGH } ||
+        runtime.hasImFocusAnomaly
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 14.dp),
+    ) {
+        DiagStatusRow(
+            title = "LSPosed 同链路冲突风险",
+            subtitle = "已检测到以下已安装且关联相同系统接口的模块或运行期跳过信号；若在 LSPosed 中启用对应功能，可能影响本模块表现，请按需排查取舍。",
+            badgeText = "发现 $totalCount 项",
+            badgeTone = if (hasHighRisk) BadgeTone.ERROR else BadgeTone.WARNING,
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (runtime.hasImFocusAnomaly) {
+                RuntimeAlertCard(
+                    title = "运行期实测 · 聊天通知被转为焦点/超级岛通知",
+                    body = "本模块运行期间检测到来自 ${runtime.lastImFocusPackage} 的悬浮通知被标记为焦点/超级岛通知并跳过防偷窥（累计 ${runtime.imFocusSkipCount} 次）。建议检查第三方超级岛或焦点通知转发类模块是否开启了对该应用的转发。",
+                )
+            }
+
+            if (showNativeSwitchRuntimeAlert) {
+                RuntimeAlertCard(
+                    title = "运行期实测 · 原生防偷窥开关关闭导致跳过",
+                    body = "本模块运行期间有 ${runtime.nativeSwitchOffSkipCount} 次悬浮通知因系统原生「通知防偷窥」开关处于关闭状态而被跳过，请前往「通知样式设置」开启。",
+                )
+            }
+
+            report.modules.forEach { module ->
+                ConflictModuleCard(module = module)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeAlertCard(
+    title: String,
+    body: String,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(17.dp),
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                lineHeight = 19.sp,
+                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.92f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConflictModuleCard(
+    module: ConflictModuleInfo,
+) {
+    val isHigh = module.severity == ConflictSeverity.HIGH
+    val pillContainer = if (isHigh) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val pillContent = if (isHigh) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = module.appLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = module.packageName,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                StatusPill(
+                    text = module.severity.label,
+                    containerColor = pillContainer,
+                    contentColor = pillContent,
+                )
+            }
+
+            Text(
+                text = "关联链路：${module.domains.joinToString(" · ") { it.title }}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+
+            Text(
+                text = "可能影响：${module.domains.joinToString("；") { it.impactSummary }}",
+                style = MaterialTheme.typography.bodySmall,
+                lineHeight = 19.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }
 
 @Composable

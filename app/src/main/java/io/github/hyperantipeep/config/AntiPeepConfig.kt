@@ -14,18 +14,6 @@ enum class AppFilterMode(val wireValue: String) {
     }
 }
 
-enum class DetectionBackendMode(val wireValue: String) {
-    AUTO("auto"),
-    FORCE_2D_FACE("force_2d"),
-    NATIVE_AON_ONLY("native_only");
-
-    companion object {
-        fun fromWire(value: String?): DetectionBackendMode {
-            return entries.firstOrNull { it.wireValue == value } ?: AntiPeepConfig.DEFAULT_BACKEND_MODE
-        }
-    }
-}
-
 enum class MultiFaceStrategy(val wireValue: String) {
     STRICT("strict"),
     FAST_OPTIMISTIC("fast_optimistic");
@@ -76,12 +64,12 @@ enum class TuningPreset(
 
 data class ConfigSnapshot(
     val masterEnabled: Boolean = AntiPeepConfig.DEFAULT_MASTER_ENABLED,
-    val backendMode: DetectionBackendMode = AntiPeepConfig.DEFAULT_BACKEND_MODE,
     val headsUpEnabled: Boolean = AntiPeepConfig.DEFAULT_HEADS_UP_ENABLED,
     val headsCallEnabled: Boolean = AntiPeepConfig.DEFAULT_HEADS_CALL_ENABLED,
     val lockscreenRevealEnabled: Boolean = AntiPeepConfig.DEFAULT_LOCKSCREEN_REVEAL_ENABLED,
     val lockscreenRevealMode: LockscreenRevealMode = LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF,
     val lockscreenRevealOtp: Boolean = AntiPeepConfig.DEFAULT_LOCKSCREEN_REVEAL_OTP,
+    val lockscreenAuthTimeoutMs: Int = AntiPeepConfig.DEFAULT_LOCKSCREEN_AUTH_TIMEOUT_MS,
     val recheckIntervalMs: Int = AntiPeepConfig.DEFAULT_RECHECK_INTERVAL_MS,
     val backoffMaxMs: Int = AntiPeepConfig.DEFAULT_BACKOFF_MAX_MS,
     val hideGraceMs: Int = AntiPeepConfig.DEFAULT_HIDE_GRACE_MS,
@@ -134,12 +122,12 @@ object AntiPeepConfig {
     const val PREFS_GROUP = "hyper_antipeep_config"
 
     const val KEY_MASTER_ENABLED = "master_enabled"
-    const val KEY_BACKEND_MODE = "backend_mode"
     const val KEY_HEADS_UP_ENABLED = "heads_up_enabled"
     const val KEY_HEADS_CALL_ENABLED = "heads_call_enabled"
     const val KEY_LOCKSCREEN_REVEAL_ENABLED = "lockscreen_reveal_enabled"
     const val KEY_LOCKSCREEN_REVEAL_MODE = "lockscreen_reveal_mode"
     const val KEY_LOCKSCREEN_REVEAL_OTP = "lockscreen_reveal_otp"
+    const val KEY_LOCKSCREEN_AUTH_TIMEOUT_MS = "lockscreen_auth_timeout_ms"
     const val KEY_RECHECK_INTERVAL_MS = "recheck_interval_ms"
     const val KEY_BACKOFF_MAX_MS = "backoff_max_ms"
     const val KEY_HIDE_GRACE_MS = "hide_grace_ms"
@@ -157,11 +145,11 @@ object AntiPeepConfig {
     const val KEY_DEBUG_LOG = "debug_log"
 
     const val DEFAULT_MASTER_ENABLED = true
-    val DEFAULT_BACKEND_MODE = DetectionBackendMode.FORCE_2D_FACE
     const val DEFAULT_HEADS_UP_ENABLED = true
     const val DEFAULT_HEADS_CALL_ENABLED = true
     const val DEFAULT_LOCKSCREEN_REVEAL_ENABLED = false
     const val DEFAULT_LOCKSCREEN_REVEAL_OTP = false
+    const val DEFAULT_LOCKSCREEN_AUTH_TIMEOUT_MS = 5_000
     const val DEFAULT_RECHECK_INTERVAL_MS = 600
     const val DEFAULT_BACKOFF_MAX_MS = 1000
     const val DEFAULT_HIDE_GRACE_MS = 1200
@@ -173,6 +161,7 @@ object AntiPeepConfig {
     val BACKOFF_MAX_RANGE = 400..3000
     val HIDE_GRACE_RANGE = 500..3000
     val INITIAL_TIMEOUT_RANGE = 1000..5000
+    val LOCKSCREEN_AUTH_TIMEOUT_RANGE = 3_000..15_000
 
     fun encodePackageListCsv(packages: Collection<String>): String {
         return packages
@@ -213,6 +202,11 @@ object AntiPeepConfig {
         )
         val hideGrace = safeInt(KEY_HIDE_GRACE_MS, DEFAULT_HIDE_GRACE_MS, HIDE_GRACE_RANGE)
         val initialTimeout = safeInt(KEY_INITIAL_TIMEOUT_MS, DEFAULT_INITIAL_TIMEOUT_MS, INITIAL_TIMEOUT_RANGE)
+        val lockscreenAuthTimeout = safeInt(
+            KEY_LOCKSCREEN_AUTH_TIMEOUT_MS,
+            DEFAULT_LOCKSCREEN_AUTH_TIMEOUT_MS,
+            LOCKSCREEN_AUTH_TIMEOUT_RANGE,
+        )
 
         val filteredPackages = runCatching {
             parsePackageListCsv(prefs.getString(KEY_FILTERED_PACKAGES_CSV, ""))
@@ -220,9 +214,6 @@ object AntiPeepConfig {
 
         return ConfigSnapshot(
             masterEnabled = safeBool(KEY_MASTER_ENABLED, DEFAULT_MASTER_ENABLED),
-            backendMode = DetectionBackendMode.fromWire(
-                safeString(KEY_BACKEND_MODE, DEFAULT_BACKEND_MODE.wireValue)
-            ),
             headsUpEnabled = safeBool(KEY_HEADS_UP_ENABLED, DEFAULT_HEADS_UP_ENABLED),
             headsCallEnabled = safeBool(KEY_HEADS_CALL_ENABLED, DEFAULT_HEADS_CALL_ENABLED),
             lockscreenRevealEnabled = safeBool(KEY_LOCKSCREEN_REVEAL_ENABLED, DEFAULT_LOCKSCREEN_REVEAL_ENABLED),
@@ -230,6 +221,7 @@ object AntiPeepConfig {
                 safeString(KEY_LOCKSCREEN_REVEAL_MODE, LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF.wireValue)
             ),
             lockscreenRevealOtp = safeBool(KEY_LOCKSCREEN_REVEAL_OTP, DEFAULT_LOCKSCREEN_REVEAL_OTP),
+            lockscreenAuthTimeoutMs = lockscreenAuthTimeout,
             recheckIntervalMs = recheck,
             backoffMaxMs = backoffMax,
             hideGraceMs = hideGrace,
@@ -257,14 +249,18 @@ object AntiPeepConfig {
             INITIAL_TIMEOUT_RANGE.first,
             INITIAL_TIMEOUT_RANGE.last,
         )
+        val lockscreenAuthTimeout = snapshot.lockscreenAuthTimeoutMs.coerceIn(
+            LOCKSCREEN_AUTH_TIMEOUT_RANGE.first,
+            LOCKSCREEN_AUTH_TIMEOUT_RANGE.last,
+        )
         return editor
             .putBoolean(KEY_MASTER_ENABLED, snapshot.masterEnabled)
-            .putString(KEY_BACKEND_MODE, snapshot.backendMode.wireValue)
             .putBoolean(KEY_HEADS_UP_ENABLED, snapshot.headsUpEnabled)
             .putBoolean(KEY_HEADS_CALL_ENABLED, snapshot.headsCallEnabled)
             .putBoolean(KEY_LOCKSCREEN_REVEAL_ENABLED, snapshot.lockscreenRevealEnabled)
             .putString(KEY_LOCKSCREEN_REVEAL_MODE, snapshot.lockscreenRevealMode.wireValue)
             .putBoolean(KEY_LOCKSCREEN_REVEAL_OTP, snapshot.lockscreenRevealOtp)
+            .putInt(KEY_LOCKSCREEN_AUTH_TIMEOUT_MS, lockscreenAuthTimeout)
             .putInt(KEY_RECHECK_INTERVAL_MS, recheck)
             .putInt(KEY_BACKOFF_MAX_MS, backoffMax)
             .putInt(KEY_HIDE_GRACE_MS, hideGrace)

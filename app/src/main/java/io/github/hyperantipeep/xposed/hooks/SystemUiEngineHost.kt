@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
 import android.os.SystemClock
+import io.github.hyperantipeep.diagnostics.LspModuleConflictDetector
 import io.github.hyperantipeep.xposed.ModuleLog
 import io.github.hyperantipeep.xposed.RemoteConfigClient
 import io.github.hyperantipeep.xposed.engine.AntiPeepBinderClient
@@ -150,6 +151,7 @@ object SystemUiEngineHost {
                 AntiPeepProtocol.HOST_OP_START_SESSION,
                 AntiPeepProtocol.HOST_OP_CANCEL_SESSION,
                 AntiPeepProtocol.HOST_OP_GET_FACE_DIAGNOSTIC_STATUS,
+                AntiPeepProtocol.HOST_OP_GET_RUNTIME_DIAGNOSTICS,
                 -> handleRemoteRelayTransact(code, data, reply)
                 else -> super.onTransact(code, data, reply, flags)
             }
@@ -286,6 +288,13 @@ object SystemUiEngineHost {
                         ?: AntiPeepProtocol.FACE_DIAG_UNKNOWN
                     reply?.writeNoException()
                     reply?.writeInt(status)
+                }
+                AntiPeepProtocol.HOST_OP_GET_RUNTIME_DIAGNOSTICS -> {
+                    val encoded = LspModuleConflictDetector.encodeRuntimeSignals(
+                        HeadsUpAntiPeepController.snapshotRuntimeDiagnostics()
+                    )
+                    reply?.writeNoException()
+                    reply?.writeString(encoded)
                 }
                 AntiPeepProtocol.HOST_OP_START_SESSION -> {
                     val token = data.readStrongBinder()

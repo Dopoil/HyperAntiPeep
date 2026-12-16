@@ -31,7 +31,6 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -44,10 +43,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.github.hyperantipeep.config.AppFilterMode
 import io.github.hyperantipeep.config.ConfigSnapshot
-import io.github.hyperantipeep.config.DetectionBackendMode
 import io.github.hyperantipeep.config.LockscreenRevealMode
 import io.github.hyperantipeep.config.MultiFaceStrategy
 import io.github.hyperantipeep.data.HyperOsDiagnostics
@@ -209,6 +206,39 @@ fun OverviewTab(
                             },
                         )
 
+                        CardDivider()
+
+                        val selectedLockscreenTimeout = when {
+                            config.lockscreenAuthTimeoutMs <= 6_500 -> 5_000
+                            config.lockscreenAuthTimeoutMs <= 9_000 -> 8_000
+                            else -> 10_000
+                        }
+                        SegmentedChoiceSection(
+                            title = "锁屏超时休眠窗口",
+                            options = listOf(
+                                SegmentedOption(
+                                    value = 5_000,
+                                    label = "5 秒",
+                                    description = "默认省电 · 亮屏 5 秒未检测到机主即休眠；超时后轻触锁屏或收到新消息会自动重新扫描",
+                                ),
+                                SegmentedOption(
+                                    value = 8_000,
+                                    label = "8 秒",
+                                    description = "均衡等待 · 亮屏后持续等待 8 秒再休眠，适合稍慢拿起查看；超时后轻触或新消息可重新唤醒",
+                                ),
+                                SegmentedOption(
+                                    value = 10_000,
+                                    label = "10 秒",
+                                    description = "长等待 · 亮屏后持续等待 10 秒再休眠，略增待机功耗；超时后轻触或新消息仍可重新唤醒",
+                                ),
+                            ),
+                            selected = selectedLockscreenTimeout,
+                            enabled = masterOn,
+                            onSelected = { timeoutMs ->
+                                onUpdateConfig { it.copy(lockscreenAuthTimeoutMs = timeoutMs) }
+                            },
+                        )
+
                         if (envSnapshot.isNativeLockscreenFaceUnlockEnabled) {
                             InlineNoticeBanner(
                                 icon = Icons.Rounded.WarningAmber,
@@ -247,62 +277,23 @@ fun OverviewTab(
 
         item(key = "recognition_engine") {
             SectionHeader(
-                title = "识别引擎与多人脸双检",
-                subtitle = "结合澎湃 OS 2D 人脸服务与端侧 YuNet FP16 广角多人脸模型",
+                title = "端侧 AI 多人脸双检",
+                subtitle = "基于系统 2D 人脸核验机主，叠加端侧 YuNet FP16 广角多人脸检测拦截旁窥",
             )
             Spacer(modifier = Modifier.height(6.dp))
             SettingsCard {
-                SegmentedChoiceSection(
-                    title = "识别后端模式",
-                    options = listOf(
-                        SegmentedOption(
-                            value = DetectionBackendMode.FORCE_2D_FACE,
-                            label = "2D 人脸",
-                            description = "默认推荐 · 统一启用 2D 人脸与多人脸双检，完整支持黑白名单与动态回遮",
-                        ),
-                        SegmentedOption(
-                            value = DetectionBackendMode.AUTO,
-                            label = "自动协同",
-                            description = "支持原生隐私通知的 AON 机型交回系统低功耗 AON，其余机型走 2D 引擎",
-                        ),
-                        SegmentedOption(
-                            value = DetectionBackendMode.NATIVE_AON_ONLY,
-                            label = "仅原生 AON",
-                            description = "悬浮通知完全交给系统原生 AON，不调用 2D 人脸与端侧多人脸模型",
-                        ),
-                    ),
-                    selected = config.backendMode,
-                    enabled = masterOn,
-                    onSelected = { mode ->
-                        onUpdateConfig { it.copy(backendMode = mode) }
-                    },
-                )
-
-                AnimatedVisibility(visible = config.backendMode != DetectionBackendMode.FORCE_2D_FACE) {
-                    BackendTradeoffCard(
-                        mode = config.backendMode,
-                        enabled = masterOn,
-                        onSwitchTo2d = {
-                            onUpdateConfig { it.copy(backendMode = DetectionBackendMode.FORCE_2D_FACE) }
-                        },
-                    )
-                }
-
-                CardDivider()
-
-                val multiFaceAllowed = masterOn && config.backendMode != DetectionBackendMode.NATIVE_AON_ONLY
                 SwitchPreferenceRow(
                     icon = Icons.Rounded.Groups,
                     title = "端侧 YuNet 多人脸防偷窥",
                     subtitle = "前置 4:3 全画幅抓拍 + 纯 Kotlin FP16 卷积推理，检测到 2 张及以上人脸时立即隐藏",
                     checked = config.multiFaceEnabled,
-                    enabled = multiFaceAllowed,
+                    enabled = masterOn,
                     onCheckedChange = { checked ->
                         onUpdateConfig { it.copy(multiFaceEnabled = checked) }
                     },
                 )
 
-                AnimatedVisibility(visible = config.multiFaceEnabled && multiFaceAllowed) {
+                AnimatedVisibility(visible = config.multiFaceEnabled && masterOn) {
                     SegmentedChoiceSection(
                         title = "多人脸校验策略",
                         options = listOf(
@@ -318,7 +309,7 @@ fun OverviewTab(
                             ),
                         ),
                         selected = config.multiFaceStrategy,
-                        enabled = multiFaceAllowed,
+                        enabled = masterOn,
                         onSelected = { strategy ->
                             onUpdateConfig { it.copy(multiFaceStrategy = strategy) }
                         },
@@ -512,131 +503,6 @@ private fun HeroStatusCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(if (!active) "查看激活诊断" else "补全缺失作用域")
-                    }
-                }
-            }
-        }
-    }
-}
-
-private data class TradeoffBullet(
-    val tag: String,
-    val detail: String,
-    val emphasized: Boolean = false,
-)
-
-@Composable
-private fun BackendTradeoffCard(
-    mode: DetectionBackendMode,
-    enabled: Boolean,
-    onSwitchTo2d: () -> Unit,
-) {
-    val isNativeOnly = mode == DetectionBackendMode.NATIVE_AON_ONLY
-    val bg = if (isNativeOnly) {
-        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
-    } else {
-        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-    }
-    val fg = if (isNativeOnly) {
-        MaterialTheme.colorScheme.onErrorContainer
-    } else {
-        MaterialTheme.colorScheme.onSecondaryContainer
-    }
-    val title = if (isNativeOnly) "仅原生 AON · 功能取舍" else "自动协同 · 功能取舍"
-    val bullets = if (isNativeOnly) {
-        listOf(
-            TradeoffBullet("范围", "悬浮通知完全交由系统原生 AON，不调用 2D 与多人脸模型"),
-            TradeoffBullet("限制", "分应用黑白名单、横幅动态回遮与端侧 YuNet 多人检测均不介入", emphasized = true),
-            TradeoffBullet("注意", "若设备无硬件 AON 或原厂未开放隐私通知开关，防偷窥将不生效", emphasized = true),
-        )
-    } else {
-        listOf(
-            TradeoffBullet("优势", "原生支持 AON 的机型上，悬浮通知走低功耗硬件更省电"),
-            TradeoffBullet("限制", "交回原生后，悬浮通知不支持黑白名单、动态回遮与 YuNet 多人检测（老机型亦仅数人脸不验机主）", emphasized = true),
-            TradeoffBullet("保留", "锁屏人脸展开与悬浮来电仍由本模块 2D 引擎接管"),
-        )
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = bg,
-        contentColor = fg,
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = if (isNativeOnly) Icons.Rounded.WarningAmber else Icons.Rounded.Info,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    onClick = onSwitchTo2d,
-                    enabled = enabled,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp),
-                ) {
-                    Text(
-                        text = "切回 2D 人脸",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-
-            HorizontalDivider(
-                modifier = Modifier.padding(vertical = 8.dp),
-                color = fg.copy(alpha = 0.14f),
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (item in bullets) {
-                    val tagBg = when {
-                        item.emphasized && isNativeOnly -> MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
-                        item.emphasized -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
-                        else -> fg.copy(alpha = 0.10f)
-                    }
-                    val tagFg = when {
-                        item.emphasized && isNativeOnly -> MaterialTheme.colorScheme.error
-                        item.emphasized -> MaterialTheme.colorScheme.tertiary
-                        else -> fg
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = tagBg,
-                            contentColor = tagFg,
-                            modifier = Modifier.padding(top = 1.dp),
-                        ) {
-                            Text(
-                                text = item.tag,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = item.detail,
-                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
-                            color = fg.copy(alpha = 0.90f),
-                            modifier = Modifier.weight(1f),
-                        )
                     }
                 }
             }

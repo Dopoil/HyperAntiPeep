@@ -58,6 +58,7 @@ internal class LockscreenRevealStateMachine {
         get() = state == State.REVEALED_ONCE || state == State.REVEALED_GUARDING
 
     private var sessionActive: Boolean = false
+    private var lastTimedOutRetryAtMs: Long = Long.MIN_VALUE
 
     fun onEnvironmentChanged(env: Environment): Transition {
         val prev = state
@@ -69,6 +70,7 @@ internal class LockscreenRevealStateMachine {
         if (!featureActive || !onVisibleLockscreen || env.nativeFaceUnlockActive) {
             val shouldStop = sessionActive
             sessionActive = false
+            lastTimedOutRetryAtMs = Long.MIN_VALUE
             state = State.IDLE
             val instantHide = wasRevealed && (!env.interactive || env.dozing)
             return Transition(
@@ -84,10 +86,16 @@ internal class LockscreenRevealStateMachine {
 
         // Still on lit, un-occluded lockscreen with feature enabled and no native face unlock conflict
         if (!env.hasEligibleRedactedNotifs) {
-            // If notifications were all dismissed/cleared while checking or guarding, stop camera cleanly
-            if (state == State.CHECKING || state == State.HIDDEN_GUARDING || state == State.REVEALED_GUARDING) {
+            // If notifications were all dismissed/cleared while checking, guarding, or timed out,
+            // return cleanly to IDLE so a brand-new arrival wakes naturally.
+            if (state == State.CHECKING ||
+                state == State.HIDDEN_GUARDING ||
+                state == State.REVEALED_GUARDING ||
+                state == State.TIMED_OUT
+            ) {
                 val shouldStop = sessionActive
                 sessionActive = false
+                lastTimedOutRetryAtMs = Long.MIN_VALUE
                 state = State.IDLE
                 return Transition(
                     previousState = prev,
@@ -242,11 +250,49 @@ internal class LockscreenRevealStateMachine {
         )
     }
 
+    /**
+     * Re-arms a fresh lockscreen face scan from [State.TIMED_OUT] upon explicit user interaction
+     * (e.g. tapping the dimming lockscreen after picking up the phone) or a new/updated lockscreen
+     * notification arrival.
+     *
+     * First retry after entering [State.TIMED_OUT] starts with zero delay; subsequent retries are
+     * throttled by [minCooldownMs] to prevent rapid camera churn if a transient error repeats.
+     */
+    fun onTimedOutRetry(
+        env: Environment,
+        nowMs: Long,
+        minCooldownMs: Long = DEFAULT_TIMED_OUT_RETRY_COOLDOWN_MS,
+    ): Transition {
+        if (state != State.TIMED_OUT) return noOpTransition()
+        val featureActive = env.config.masterEnabled && env.config.lockscreenRevealEnabled
+        val onVisibleLockscreen = env.keyguardShowing && !env.keyguardOccluded && env.interactive && !env.dozing
+        if (!featureActive || !onVisibleLockscreen || env.nativeFaceUnlockActive || !env.hasEligibleRedactedNotifs) {
+            return noOpTransition()
+        }
+        if (lastTimedOutRetryAtMs != Long.MIN_VALUE && nowMs - lastTimedOutRetryAtMs < minCooldownMs) {
+            return noOpTransition()
+        }
+        val prev = state
+        lastTimedOutRetryAtMs = nowMs
+        state = State.CHECKING
+        val needStart = !sessionActive
+        sessionActive = true
+        return Transition(
+            previousState = prev,
+            newState = state,
+            isRevealed = false,
+            revealChanged = false,
+            startSession = needStart,
+            armTimeoutWatchdog = true,
+        )
+    }
+
     fun onScreenOff(): Transition {
         val prev = state
         val wasRevealed = isRevealed
         val shouldStop = sessionActive
         sessionActive = false
+        lastTimedOutRetryAtMs = Long.MIN_VALUE
         state = State.IDLE
         return Transition(
             previousState = prev,
@@ -269,9 +315,26 @@ internal class LockscreenRevealStateMachine {
     }
 
     companion object {
+        const val DEFAULT_TIMED_OUT_RETRY_COOLDOWN_MS = 2_000L
         const val REDACTION_TYPE_NONE = 0
         const val REDACTION_TYPE_PUBLIC = 1
         const val REDACTION_TYPE_OTP = 2
+
+        /**
+         * Returns `true` when [currentPostTimes] contains either a brand-new notification key or
+         * an existing key whose `StatusBarNotification.postTime` advanced (e.g. WeChat/QQ appending
+         * a new message to the same notification key).
+         */
+        fun hasNewOrUpdatedEntry(
+            baselinePostTimes: Map<String, Long>,
+            currentPostTimes: Map<String, Long>,
+        ): Boolean {
+            for ((key, postTime) in currentPostTimes) {
+                val baseline = baselinePostTimes[key] ?: return true
+                if (postTime > baseline) return true
+            }
+            return false
+        }
 
         /**
          * Determines whether a lockscreen notification with Android 16 / 17 [nativeRedactionType]

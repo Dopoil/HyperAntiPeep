@@ -14,12 +14,12 @@ class AntiPeepConfigTest {
         val prefs = InMemorySharedPreferences()
         val input = ConfigSnapshot(
             masterEnabled = false,
-            backendMode = DetectionBackendMode.FORCE_2D_FACE,
             headsUpEnabled = false,
             headsCallEnabled = true,
             lockscreenRevealEnabled = true,
             lockscreenRevealMode = LockscreenRevealMode.CONTINUOUS_GUARD,
             lockscreenRevealOtp = true,
+            lockscreenAuthTimeoutMs = 8_000,
             recheckIntervalMs = 1500,
             backoffMaxMs = 900, // deliberately smaller than recheck -> must clamp to >= 1500
             hideGraceMs = 2400,
@@ -35,12 +35,12 @@ class AntiPeepConfigTest {
         val restored = AntiPeepConfig.from(prefs)
 
         assertEquals(false, restored.masterEnabled)
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, restored.backendMode)
         assertEquals(false, restored.headsUpEnabled)
         assertEquals(true, restored.headsCallEnabled)
         assertEquals(true, restored.lockscreenRevealEnabled)
         assertEquals(LockscreenRevealMode.CONTINUOUS_GUARD, restored.lockscreenRevealMode)
         assertEquals(true, restored.lockscreenRevealOtp)
+        assertEquals(8_000, restored.lockscreenAuthTimeoutMs)
         assertEquals(1500, restored.recheckIntervalMs)
         assertEquals(1500, restored.backoffMaxMs)
         assertEquals(2400, restored.hideGraceMs)
@@ -73,21 +73,40 @@ class AntiPeepConfigTest {
     }
 
     @Test
-    fun backendModeDefaultsToForce2dFaceWhilePreservingAllWireValues() {
+    fun legacyBackendModeKeyInPrefsIsGracefullyIgnoredOnUpgrade() {
+        val prefs = InMemorySharedPreferences()
+        prefs.edit()
+            .putString("backend_mode", "native_only")
+            .putBoolean(AntiPeepConfig.KEY_MASTER_ENABLED, true)
+            .putBoolean(AntiPeepConfig.KEY_HEADS_UP_ENABLED, true)
+            .apply()
+
+        val restored = AntiPeepConfig.from(prefs)
+        assertTrue(restored.masterEnabled)
+        assertTrue(restored.headsUpEnabled)
+        assertTrue(restored.headsCallEnabled)
+        assertEquals(AntiPeepConfig.DEFAULT_MULTI_FACE_ENABLED, restored.multiFaceEnabled)
+    }
+
+    @Test
+    fun lockscreenAuthTimeoutDefaultsTo5sAndClampsOutOfRangeValues() {
         val emptyPrefs = InMemorySharedPreferences()
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, ConfigSnapshot().backendMode)
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, AntiPeepConfig.from(emptyPrefs).backendMode)
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, AntiPeepConfig.from(null).backendMode)
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, DetectionBackendMode.fromWire(null))
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, DetectionBackendMode.fromWire("unknown"))
+        assertEquals(5_000, ConfigSnapshot().lockscreenAuthTimeoutMs)
+        assertEquals(5_000, AntiPeepConfig.from(emptyPrefs).lockscreenAuthTimeoutMs)
 
-        // Existing saved wire values remain fully compatible across upgrades
-        assertEquals(DetectionBackendMode.AUTO, DetectionBackendMode.fromWire("auto"))
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, DetectionBackendMode.fromWire("force_2d"))
-        assertEquals(DetectionBackendMode.NATIVE_AON_ONLY, DetectionBackendMode.fromWire("native_only"))
+        // Too low clamps to 3_000
+        AntiPeepConfig.writeTo(emptyPrefs.edit(), ConfigSnapshot(lockscreenAuthTimeoutMs = 500)).apply()
+        assertEquals(3_000, AntiPeepConfig.from(emptyPrefs).lockscreenAuthTimeoutMs)
 
-        emptyPrefs.edit().putString(AntiPeepConfig.KEY_BACKEND_MODE, "auto").apply()
-        assertEquals(DetectionBackendMode.AUTO, AntiPeepConfig.from(emptyPrefs).backendMode)
+        // Too high clamps to 15_000
+        AntiPeepConfig.writeTo(emptyPrefs.edit(), ConfigSnapshot(lockscreenAuthTimeoutMs = 60_000)).apply()
+        assertEquals(15_000, AntiPeepConfig.from(emptyPrefs).lockscreenAuthTimeoutMs)
+
+        // Valid presets round-trip verbatim
+        for (presetMs in listOf(5_000, 8_000, 10_000)) {
+            AntiPeepConfig.writeTo(emptyPrefs.edit(), ConfigSnapshot(lockscreenAuthTimeoutMs = presetMs)).apply()
+            assertEquals(presetMs, AntiPeepConfig.from(emptyPrefs).lockscreenAuthTimeoutMs)
+        }
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

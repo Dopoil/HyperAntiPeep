@@ -202,4 +202,108 @@ class LockscreenRevealStateMachineTest {
             )
         )
     }
+
+    @Test
+    fun timedOutRetryWakesImmediatelyOnFirstInteractionAndEnforcesCooldown() {
+        val sm = LockscreenRevealStateMachine()
+        val env = lockscreenEnv(mode = LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF)
+
+        sm.onEnvironmentChanged(env)
+        assertEquals(LockscreenRevealStateMachine.State.CHECKING, sm.state)
+        sm.onAuthTimeout()
+        assertEquals(LockscreenRevealStateMachine.State.TIMED_OUT, sm.state)
+
+        // First touch/new-notif retry starts immediately with zero delay
+        val firstRetry = sm.onTimedOutRetry(env, nowMs = 5_100L)
+        assertEquals(LockscreenRevealStateMachine.State.CHECKING, firstRetry.newState)
+        assertTrue(firstRetry.startSession)
+        assertTrue(firstRetry.armTimeoutWatchdog)
+
+        // Repeated retry while already CHECKING is a no-op
+        val whileChecking = sm.onTimedOutRetry(env, nowMs = 5_200L)
+        assertEquals(LockscreenRevealStateMachine.State.CHECKING, whileChecking.newState)
+        assertFalse(whileChecking.startSession)
+
+        // Fast engine error drops back into TIMED_OUT; retry within 2000ms cooldown is throttled
+        sm.onEngineError(AntiPeepProtocol.ERROR_HW_UNAVAILABLE)
+        assertEquals(LockscreenRevealStateMachine.State.TIMED_OUT, sm.state)
+        val throttled = sm.onTimedOutRetry(env, nowMs = 6_900L)
+        assertEquals(LockscreenRevealStateMachine.State.TIMED_OUT, throttled.newState)
+        assertFalse(throttled.startSession)
+
+        // Once 2000ms cooldown has elapsed, retry succeeds again
+        val secondRetry = sm.onTimedOutRetry(env, nowMs = 7_100L)
+        assertEquals(LockscreenRevealStateMachine.State.CHECKING, secondRetry.newState)
+        assertTrue(secondRetry.startSession)
+        assertTrue(secondRetry.armTimeoutWatchdog)
+
+        // Screen off resets cooldown for the next wake cycle
+        sm.onScreenOff()
+        sm.onEnvironmentChanged(env)
+        sm.onAuthTimeout()
+        val afterScreenOff = sm.onTimedOutRetry(env, nowMs = 7_300L)
+        assertEquals(LockscreenRevealStateMachine.State.CHECKING, afterScreenOff.newState)
+        assertTrue(afterScreenOff.startSession)
+    }
+
+    @Test
+    fun timedOutRetryGuardsNonInteractiveLockscreenAndClearsToIdleWhenNotifsDismissed() {
+        val sm = LockscreenRevealStateMachine()
+        val env = lockscreenEnv()
+
+        sm.onEnvironmentChanged(env)
+        sm.onAuthTimeout()
+        assertEquals(LockscreenRevealStateMachine.State.TIMED_OUT, sm.state)
+
+        // Double-tap-to-sleep turned screen non-interactive before debounce fired -> never wake camera
+        assertFalse(sm.onTimedOutRetry(env.copy(interactive = false), nowMs = 6_000L).startSession)
+        assertFalse(sm.onTimedOutRetry(env.copy(dozing = true), nowMs = 6_000L).startSession)
+        assertFalse(sm.onTimedOutRetry(env.copy(keyguardShowing = false), nowMs = 6_000L).startSession)
+        assertFalse(sm.onTimedOutRetry(env.copy(nativeFaceUnlockActive = true), nowMs = 6_000L).startSession)
+        assertFalse(sm.onTimedOutRetry(env.copy(hasEligibleRedactedNotifs = false), nowMs = 6_000L).startSession)
+
+        // Dismissing all lockscreen notifications exits TIMED_OUT -> IDLE so next arrival starts fresh
+        val cleared = sm.onEnvironmentChanged(env.copy(hasEligibleRedactedNotifs = false))
+        assertEquals(LockscreenRevealStateMachine.State.IDLE, cleared.newState)
+        val freshArrival = sm.onEnvironmentChanged(env)
+        assertEquals(LockscreenRevealStateMachine.State.CHECKING, freshArrival.newState)
+        assertTrue(freshArrival.startSession)
+    }
+
+    @Test
+    fun newOrUpdatedEntryDetectionHandlesSameKeyWeChatUpdatesWithoutFalseWakes() {
+        val baseline = mapOf(
+            "0|com.tencent.mm|100|null|10341" to 1_700_000_001_000L,
+            "0|com.tencent.mobileqq|200|null|10342" to 1_700_000_002_000L,
+        )
+
+        // Identical list or fewer items after dismissal -> NO wake
+        assertFalse(LockscreenRevealStateMachine.hasNewOrUpdatedEntry(baseline, baseline))
+        assertFalse(
+            LockscreenRevealStateMachine.hasNewOrUpdatedEntry(
+                baseline,
+                mapOf("0|com.tencent.mm|100|null|10341" to 1_700_000_001_000L),
+            )
+        )
+        assertFalse(LockscreenRevealStateMachine.hasNewOrUpdatedEntry(baseline, emptyMap()))
+
+        // Brand-new notification key -> WAKE
+        assertTrue(
+            LockscreenRevealStateMachine.hasNewOrUpdatedEntry(
+                baseline,
+                baseline + ("0|com.eg.android.AlipayGphone|300|null|10343" to 1_700_000_005_000L),
+            )
+        )
+
+        // WeChat reuses the exact same notification key with a newer postTime -> WAKE
+        assertTrue(
+            LockscreenRevealStateMachine.hasNewOrUpdatedEntry(
+                baseline,
+                mapOf(
+                    "0|com.tencent.mm|100|null|10341" to 1_700_000_009_000L,
+                    "0|com.tencent.mobileqq|200|null|10342" to 1_700_000_002_000L,
+                ),
+            )
+        )
+    }
 }

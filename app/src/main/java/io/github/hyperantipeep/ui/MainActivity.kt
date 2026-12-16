@@ -86,12 +86,26 @@ private fun HyperAntiPeepControlPanel() {
 
     var currentTab by rememberSaveable { mutableStateOf(ControlPanelTab.OVERVIEW) }
     var showAppPicker by rememberSaveable { mutableStateOf(false) }
-    var envSnapshot by remember { mutableStateOf(HyperOsDiagnostics.inspect(context, queryBridge = false)) }
+    var envSnapshot by remember {
+        mutableStateOf(
+            HyperOsDiagnostics.inspect(
+                context = context,
+                queryBridge = false,
+                includeConflictScan = false,
+            )
+        )
+    }
 
-    val refreshEnvironment: () -> Unit = {
+    val refreshEnvironment: (Boolean) -> Unit = { forceConflictRefresh ->
+        val scanConflicts = currentTab == ControlPanelTab.DIAGNOSTICS
         coroutineScope.launch {
             envSnapshot = withContext(Dispatchers.IO) {
-                HyperOsDiagnostics.inspect(context, queryBridge = true)
+                HyperOsDiagnostics.inspect(
+                    context = context,
+                    queryBridge = true,
+                    includeConflictScan = scanConflicts,
+                    forceRefreshConflicts = forceConflictRefresh,
+                )
             }
         }
     }
@@ -103,8 +117,14 @@ private fun HyperAntiPeepControlPanel() {
         serviceState.runningTargets,
     ) {
         if (currentTab == ControlPanelTab.DIAGNOSTICS || currentTab == ControlPanelTab.OVERVIEW) {
+            val scanConflicts = currentTab == ControlPanelTab.DIAGNOSTICS
             envSnapshot = withContext(Dispatchers.IO) {
-                HyperOsDiagnostics.inspect(context, queryBridge = true)
+                HyperOsDiagnostics.inspect(
+                    context = context,
+                    queryBridge = true,
+                    includeConflictScan = scanConflicts,
+                    forceRefreshConflicts = false,
+                )
             }
         }
     }
@@ -113,7 +133,7 @@ private fun HyperAntiPeepControlPanel() {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 XposedServiceManager.refreshServiceState()
-                refreshEnvironment()
+                refreshEnvironment(false)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -200,7 +220,7 @@ private fun HyperAntiPeepControlPanel() {
                         envSnapshot = envSnapshot,
                         onRefresh = {
                             XposedServiceManager.refreshServiceState()
-                            refreshEnvironment()
+                            refreshEnvironment(true)
                             showMessage("已刷新框架与系统环境状态")
                         },
                         onRequestMissingScopes = {

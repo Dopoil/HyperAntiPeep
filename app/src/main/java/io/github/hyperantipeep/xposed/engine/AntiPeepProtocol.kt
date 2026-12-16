@@ -29,12 +29,14 @@ object AntiPeepProtocol {
     const val OP_CANCEL_SESSION = 5
     const val OP_REGISTER_ENGINE_HOST = 6
     const val OP_GET_DIAGNOSTIC_FACE_STATUS = 7
+    const val OP_SCAN_CONFLICT_MODULES = 8
 
     // Engine host transaction codes (system_server relay -> SystemUI engine host)
     const val HOST_OP_HAS_ENROLLED_FACES = 1
     const val HOST_OP_START_SESSION = 2
     const val HOST_OP_CANCEL_SESSION = 3
     const val HOST_OP_GET_FACE_DIAGNOSTIC_STATUS = 4
+    const val HOST_OP_GET_RUNTIME_DIAGNOSTICS = 5
 
     // Callback transaction codes (from system_server -> client Binder)
     const val CB_ON_VERDICT = 1

@@ -8,8 +8,11 @@ import android.hardware.biometrics.BiometricManager
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
+import io.github.hyperantipeep.diagnostics.DiagnosticConflictReport
+import io.github.hyperantipeep.diagnostics.LspModuleConflictDetector
 import io.github.hyperantipeep.xposed.engine.AntiPeepBinderClient
 import io.github.hyperantipeep.xposed.engine.AntiPeepProtocol
+import java.util.concurrent.ConcurrentHashMap
 
 enum class FaceRecognitionStatus {
     ENROLLED_READY,
@@ -56,6 +59,7 @@ data class HyperOsEnvironmentSnapshot(
     val lockscreenFaceStayOnScreen: Int = -1,
     val lockscreenShowNotifications: Int,
     val lockscreenAllowPrivateNotifications: Int,
+    val conflictReport: DiagnosticConflictReport = DiagnosticConflictReport.EMPTY,
 ) {
     val devicePrimaryTitle: String
         get() = marketName.ifBlank { modelCode.ifBlank { "未知设备" } }
@@ -143,6 +147,7 @@ object HyperOsDiagnostics {
 
     private val HYPER_OS_VERSION_REGEX = Regex("""^OS(\d+\.\d+\.\d+)(?:\.\d+)?""")
     private val HYPER_OS_SHORT_REGEX = Regex("""^OS(\d+\.\d+)""")
+    private val localConflictApkCache = ConcurrentHashMap<String, LspModuleConflictDetector.ApkScanCacheEntry>()
 
     fun formatHyperOsDisplayVersion(incremental: String?, versionName: String?): String {
         val inc = incremental?.trim().orEmpty()
@@ -229,7 +234,12 @@ object HyperOsDiagnostics {
         }
     }
 
-    fun inspect(context: Context, queryBridge: Boolean = true): HyperOsEnvironmentSnapshot {
+    fun inspect(
+        context: Context,
+        queryBridge: Boolean = true,
+        includeConflictScan: Boolean = queryBridge,
+        forceRefreshConflicts: Boolean = false,
+    ): HyperOsEnvironmentSnapshot {
         val cr = context.contentResolver
 
         val marketName = firstNonBlankProp(
@@ -291,6 +301,16 @@ object HyperOsDiagnostics {
             Settings.Secure.getInt(cr, SETTING_LOCK_SCREEN_ALLOW_PRIVATE, -1)
         }.getOrDefault(-1)
 
+        val conflictReport = if (includeConflictScan) {
+            inspectConflictDiagnostics(
+                context = context,
+                queryBridge = queryBridge,
+                forceRefresh = forceRefreshConflicts,
+            )
+        } else {
+            DiagnosticConflictReport.EMPTY
+        }
+
         return HyperOsEnvironmentSnapshot(
             marketName = marketName,
             modelCode = modelCode,
@@ -308,6 +328,36 @@ object HyperOsDiagnostics {
             lockscreenFaceStayOnScreen = faceStayScreen,
             lockscreenShowNotifications = lockShow,
             lockscreenAllowPrivateNotifications = lockPrivate,
+            conflictReport = conflictReport,
+        )
+    }
+
+    private fun inspectConflictDiagnostics(
+        context: Context,
+        queryBridge: Boolean,
+        forceRefresh: Boolean,
+    ): DiagnosticConflictReport {
+        if (queryBridge) {
+            val fromBridge = runCatching {
+                AntiPeepBinderClient.scanConflictDiagnostics(
+                    context = context,
+                    forceRefresh = forceRefresh,
+                )
+            }.getOrNull()
+            if (fromBridge != null) {
+                return fromBridge
+            }
+        }
+        val localModules = runCatching {
+            LspModuleConflictDetector.scanInstalledModules(
+                context = context,
+                selfPackageName = context.packageName,
+                apkCache = localConflictApkCache,
+            )
+        }.getOrDefault(emptyList())
+        return DiagnosticConflictReport(
+            modules = localModules,
+            scannedViaSystemBridge = false,
         )
     }
 

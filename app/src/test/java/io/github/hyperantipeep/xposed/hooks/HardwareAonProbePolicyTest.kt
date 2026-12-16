@@ -119,6 +119,7 @@ class HardwareAonProbePolicyTest {
             AntiPeepProtocol.OP_CANCEL_SESSION,
             AntiPeepProtocol.OP_REGISTER_ENGINE_HOST,
             AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS,
+            AntiPeepProtocol.OP_SCAN_CONFLICT_MODULES,
         )
 
         // SYSTEM_UI_HOST (shared uid=1000 or dedicated-UID Android 17 SystemUI) may invoke every op
@@ -161,6 +162,12 @@ class HardwareAonProbePolicyTest {
             BridgeAccessPolicy.isOperationAllowed(
                 BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP,
                 AntiPeepProtocol.OP_GET_DIAGNOSTIC_FACE_STATUS,
+            ),
+        )
+        assertTrue(
+            BridgeAccessPolicy.isOperationAllowed(
+                BridgeAccessPolicy.CallerRole.DIAGNOSTIC_APP,
+                AntiPeepProtocol.OP_SCAN_CONFLICT_MODULES,
             ),
         )
 

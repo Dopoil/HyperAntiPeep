@@ -14,7 +14,7 @@ import io.github.libxposed.api.XposedModule
  * Stage 2 (Heads-up notification anti-peep):
  * - Unlocks `support_multiple_faces_aon` (`FeatureParser` + `MiuiConfigs.SUPPORT_MULTIPLE_FACES_AON`).
  * - Bridges `MiAONManager` (`bind`, `startAONFaceCheck`, `endAONFaceCheck`) to `AntiPeepBinderClient`.
- * - Enforces per-app allow/deny filter & backend policy in `HeadsUpSensitiveManager.shouldApplyAON`.
+ * - Enforces per-app allow/deny filter & eligibility policy in `HeadsUpSensitiveManager.shouldApplyAON`.
  * - Tracks pinned heads-up banners via `BaseHeadsUpManager` (`showNotification`, `onEntryRemoved`)
  *   for continuous real-time hide/reveal and immediate camera teardown when dismissed.
  * - Ensures `FLAG_CONTENT_VIEW_PUBLIC` is inflated in `HeadsUpViewBinder.bindHeadsUpView`.
@@ -69,6 +69,13 @@ object SystemUiHooks : ScopeHookHandler {
         "com.android.systemui.statusbar.notification.collection.inflation.NotificationRowBinderImpl"
     private const val PREPARATION_COORDINATOR_CLASS =
         "com.android.systemui.statusbar.notification.collection.coordinator.PreparationCoordinator"
+    private val SHADE_WINDOW_VIEW_CANDIDATES = listOf(
+        "com.android.systemui.shade.NotificationShadeWindowView",
+        "com.android.systemui.statusbar.phone.NotificationShadeWindowView",
+    )
+    private val NOTIF_STACK_LAYOUT_CANDIDATES = listOf(
+        "com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout",
+    )
 
     override val scope: TargetScope = TargetScope.SYSTEM_UI
 
@@ -224,10 +231,7 @@ object SystemUiHooks : ScopeHookHandler {
                         val mgr = chain.thisObject
                         val entry = chain.getArg(0)
                         if (mgr != null) {
-                            val override = HeadsUpAntiPeepController.evaluateShouldApplyAon(mgr, entry)
-                            if (override != null) {
-                                return@Hooker override
-                            }
+                            return@Hooker HeadsUpAntiPeepController.evaluateShouldApplyAon(mgr, entry)
                         }
                         chain.proceed()
                     },
@@ -651,6 +655,58 @@ object SystemUiHooks : ScopeHookHandler {
             }
         }
         track("SystemUI:StatusBarStateControllerImpl.setState", sbHooked)
+
+        // 12. Optional zero-overhead lockscreen touch re-trigger after TIMED_OUT sleep
+        val shadeWindowClass = registry.findClassAny(SHADE_WINDOW_VIEW_CANDIDATES, classLoader)
+        var touchRetryHooked = false
+        val dispatchTouchMethod = registry.findMethod(
+            shadeWindowClass,
+            "dispatchTouchEvent",
+            android.view.MotionEvent::class.java,
+        )
+        if (dispatchTouchMethod != null && registry.hookProtected(
+                dispatchTouchMethod,
+                "SystemUI:NotificationShadeWindowView.dispatchTouchEvent",
+                XposedInterface.Hooker { chain ->
+                    if (LockscreenRevealController.isAwaitingTimedOutRetry) {
+                        LockscreenRevealController.onLockscreenTouchEvent(
+                            chain.getArg(0) as? android.view.MotionEvent
+                        )
+                    }
+                    chain.proceed()
+                },
+            )
+        ) {
+            touchRetryHooked = true
+            ModuleLog.i(
+                "[SystemUI] Installed lockscreen timeout touch-retry hook on ${shadeWindowClass?.simpleName}"
+            )
+        }
+        if (!touchRetryHooked) {
+            val stackClass = registry.findClassAny(NOTIF_STACK_LAYOUT_CANDIDATES, classLoader)
+            val interceptMethod = registry.findMethod(
+                stackClass,
+                "onInterceptTouchEvent",
+                android.view.MotionEvent::class.java,
+            )
+            if (interceptMethod != null && registry.hookProtected(
+                    interceptMethod,
+                    "SystemUI:NotificationStackScrollLayout.onInterceptTouchEvent",
+                    XposedInterface.Hooker { chain ->
+                        if (LockscreenRevealController.isAwaitingTimedOutRetry) {
+                            LockscreenRevealController.onLockscreenTouchEvent(
+                                chain.getArg(0) as? android.view.MotionEvent
+                            )
+                        }
+                        chain.proceed()
+                    },
+                )
+            ) {
+                ModuleLog.i(
+                    "[SystemUI] Installed fallback lockscreen timeout touch-retry hook on ${stackClass?.simpleName}"
+                )
+            }
+        }
 
         return HookReport(scope, attempted, succeeded, failed)
     }

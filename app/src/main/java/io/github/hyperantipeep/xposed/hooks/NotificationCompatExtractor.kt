@@ -148,6 +148,15 @@ internal object NotificationCompatExtractor {
     }
 
     /**
+     * Extracts `StatusBarNotification.postTime` (updated by `NotificationManagerService` whenever
+     * an app posts or updates a notification, including WeChat/QQ reusing the same key).
+     */
+    fun extractPostTime(obj: Any?): Long {
+        val sbn = extractStatusBarNotification(obj) ?: return 0L
+        return runCatching { sbn.postTime }.getOrDefault(0L)
+    }
+
+    /**
      * Writes a boolean sensitivity flag (e.g. `hideSensitiveByAON`, `hideSensitiveByAppLock`) to
      * every matching carrier reachable from [entry]:
      * - HyperOS 3 stores these fields directly on `NotificationEntry`.

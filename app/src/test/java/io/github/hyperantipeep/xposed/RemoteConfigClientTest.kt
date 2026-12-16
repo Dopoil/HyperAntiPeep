@@ -3,7 +3,6 @@ package io.github.hyperantipeep.xposed
 import android.content.SharedPreferences
 import io.github.hyperantipeep.config.AntiPeepConfig
 import io.github.hyperantipeep.config.AppFilterMode
-import io.github.hyperantipeep.config.DetectionBackendMode
 import io.github.hyperantipeep.config.LockscreenRevealMode
 import io.github.hyperantipeep.config.MultiFaceStrategy
 import org.junit.After
@@ -87,7 +86,6 @@ class RemoteConfigClientTest {
             map[AntiPeepConfig.KEY_HEADS_UP_ENABLED] = true
             map[AntiPeepConfig.KEY_LOCKSCREEN_REVEAL_ENABLED] = true
             map[AntiPeepConfig.KEY_LOCKSCREEN_REVEAL_MODE] = LockscreenRevealMode.CONTINUOUS_GUARD.wireValue
-            map[AntiPeepConfig.KEY_BACKEND_MODE] = DetectionBackendMode.FORCE_2D_FACE.wireValue
             map[AntiPeepConfig.KEY_MULTI_FACE_STRATEGY] = MultiFaceStrategy.FAST_OPTIMISTIC.wireValue
             map[AntiPeepConfig.KEY_APP_FILTER_MODE] = AppFilterMode.ONLY_SELECTED.wireValue
             map[AntiPeepConfig.KEY_FILTERED_PACKAGES_CSV] = csv
@@ -97,7 +95,6 @@ class RemoteConfigClientTest {
         }
 
         val snap = AntiPeepConfig.from(prefs)
-        assertEquals(DetectionBackendMode.FORCE_2D_FACE, snap.backendMode)
         assertEquals(LockscreenRevealMode.CONTINUOUS_GUARD, snap.lockscreenRevealMode)
         assertEquals(MultiFaceStrategy.FAST_OPTIMISTIC, snap.multiFaceStrategy)
         assertEquals(AntiPeepConfig.RECHECK_RANGE.first, snap.recheckIntervalMs)

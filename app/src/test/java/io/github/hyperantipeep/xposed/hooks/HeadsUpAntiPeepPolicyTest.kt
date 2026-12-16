@@ -2,7 +2,6 @@ package io.github.hyperantipeep.xposed.hooks
 
 import io.github.hyperantipeep.config.AppFilterMode
 import io.github.hyperantipeep.config.ConfigSnapshot
-import io.github.hyperantipeep.config.DetectionBackendMode
 import io.github.hyperantipeep.xposed.engine.AntiPeepProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,7 +11,7 @@ import org.junit.Test
 class HeadsUpAntiPeepPolicyTest {
 
     @Test
-    fun featureFlagOverrideRespectsMasterBackendAndKey() {
+    fun featureFlagOverrideRespectsMasterHeadsUpAndKey() {
         val defaultCfg = ConfigSnapshot()
         assertTrue(
             FeatureFlagHooks.shouldOverrideFeatureFlag(
@@ -35,13 +34,6 @@ class HeadsUpAntiPeepPolicyTest {
                 allowWhenHeadsUpOff = true,
             )
         )
-        assertFalse(
-            FeatureFlagHooks.shouldOverrideFeatureFlag(
-                FeatureFlagHooks.FEATURE_MULTIPLE_FACES_AON,
-                defaultCfg.copy(backendMode = DetectionBackendMode.NATIVE_AON_ONLY),
-                allowWhenHeadsUpOff = true,
-            )
-        )
         assertTrue(
             FeatureFlagHooks.shouldOverrideFeatureFlag(
                 FeatureFlagHooks.FEATURE_MULTIPLE_FACES_AON,
@@ -59,42 +51,14 @@ class HeadsUpAntiPeepPolicyTest {
     }
 
     @Test
-    fun backendResolutionHandlesAutoForce2dAndNativeOnly() {
-        val autoCfg = ConfigSnapshot(backendMode = DetectionBackendMode.AUTO)
-        assertEquals(
-            BackendDecision.USE_CUSTOM_ENGINE,
-            HeadsUpAntiPeepPolicy.resolveBackend(autoCfg, AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT),
-        )
-        assertEquals(
-            BackendDecision.USE_CUSTOM_ENGINE,
-            HeadsUpAntiPeepPolicy.resolveBackend(autoCfg, AntiPeepProtocol.HW_STATE_UNKNOWN),
-        )
-        assertEquals(
-            BackendDecision.USE_NATIVE_AON,
-            HeadsUpAntiPeepPolicy.resolveBackend(autoCfg, AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT),
-        )
-
-        val force2d = ConfigSnapshot(backendMode = DetectionBackendMode.FORCE_2D_FACE)
-        assertEquals(
-            BackendDecision.USE_CUSTOM_ENGINE,
-            HeadsUpAntiPeepPolicy.resolveBackend(force2d, AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT),
-        )
-        // Default configuration uses unified 2D face engine even on native-AON flagships
-        assertEquals(
-            BackendDecision.USE_CUSTOM_ENGINE,
-            HeadsUpAntiPeepPolicy.resolveBackend(ConfigSnapshot(), AntiPeepProtocol.HW_STATE_NATIVE_AON_PRESENT),
-        )
-
-        val nativeOnly = ConfigSnapshot(backendMode = DetectionBackendMode.NATIVE_AON_ONLY)
-        assertEquals(
-            BackendDecision.USE_NATIVE_AON,
-            HeadsUpAntiPeepPolicy.resolveBackend(nativeOnly, AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT),
-        )
-
-        val disabled = ConfigSnapshot(masterEnabled = false)
-        assertEquals(
-            BackendDecision.DISABLED,
-            HeadsUpAntiPeepPolicy.resolveBackend(disabled, AntiPeepProtocol.HW_STATE_NATIVE_AON_ABSENT),
+    fun headsUpProtectionActiveRespectsMasterAndHeadsUpToggles() {
+        assertTrue(HeadsUpAntiPeepPolicy.isHeadsUpProtectionActive(ConfigSnapshot()))
+        assertFalse(HeadsUpAntiPeepPolicy.isHeadsUpProtectionActive(ConfigSnapshot(masterEnabled = false)))
+        assertFalse(HeadsUpAntiPeepPolicy.isHeadsUpProtectionActive(ConfigSnapshot(headsUpEnabled = false)))
+        assertFalse(
+            HeadsUpAntiPeepPolicy.isHeadsUpProtectionActive(
+                ConfigSnapshot(masterEnabled = false, headsUpEnabled = false)
+            )
         )
     }
 
