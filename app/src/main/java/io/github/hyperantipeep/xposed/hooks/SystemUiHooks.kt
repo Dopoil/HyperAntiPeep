@@ -53,6 +53,8 @@ object SystemUiHooks : ScopeHookHandler {
     private val HEADS_UP_COORDINATOR_CANDIDATES = listOf(
         "com.android.systemui.statusbar.notification.collection.coordinator.HeadsUpCoordinator",
     )
+    private const val HEADS_UP_CHANGED_LISTENER_CLASS =
+        "com.android.systemui.statusbar.notification.collection.coordinator.HeadsUpCoordinator\$mOnHeadsUpChangedListener\$1"
     private val SENSITIVE_CONTENT_COORDINATOR_CANDIDATES = listOf(
         "com.android.systemui.statusbar.notification.collection.coordinator.SensitiveContentCoordinatorImpl",
         "com.miui.systemui.notification.collection.coordinator.MiuiSensitiveContentCoordinatorImpl",
@@ -385,9 +387,75 @@ object SystemUiHooks : ScopeHookHandler {
                 )
             }
         }
+        // Track same-key rapid-fire heads-up updates routed through updateNotification(key, alertAgain)
+        for (m in registry.findAllMethodsByName(hunMgrClass, "updateNotification").filter { it.parameterCount >= 1 }) {
+            registry.hookProtected(
+                m,
+                "SystemUI:HeadsUpManager.updateNotification/${m.parameterCount}",
+                XposedInterface.Hooker { chain ->
+                    val mgr = chain.thisObject
+                    val keyOrEntry = chain.getArg(0)
+                    val alertAgain = (chain.args.getOrNull(1) as? Boolean) ?: true
+                    val res = chain.proceed()
+                    HeadsUpAntiPeepController.onHeadsUpUpdated(mgr, keyOrEntry, alertAgain)
+                    res
+                },
+            )
+        }
         track("SystemUI:BaseHeadsUpManager.onEntryRemoved", removeHooked)
 
-        // 5. HeadsUpViewBinder: guarantee FLAG_CONTENT_VIEW_PUBLIC is inflated for protected banners
+        // 4b. Guard HyperOS HeadsUpCoordinator$mOnHeadsUpChangedListener$1.onHeadsUpStateChanged
+        //     against its buggy `applyAon2HeadsUp` early-return that prematurely calls
+        //     `unbindHeadsUpView` -> `abortBindCallback` on arrival & retraction.
+        val coordClass = registry.findClassAny(HEADS_UP_COORDINATOR_CANDIDATES, classLoader)
+        val hunChangedListenerClass = registry.findClass(HEADS_UP_CHANGED_LISTENER_CLASS, classLoader)
+            ?: coordClass?.declaredClasses?.firstOrNull { cls ->
+                cls.interfaces.any { it.simpleName == "OnHeadsUpChangedListener" } ||
+                    registry.findAllMethodsByName(cls, "onHeadsUpStateChanged").any { it.parameterCount == 2 }
+            }
+        val stateChangedMethods = registry.findAllMethodsByName(hunChangedListenerClass, "onHeadsUpStateChanged")
+            .filter { it.parameterCount >= 2 }
+        var stateChangedGuarded = false
+        for (m in stateChangedMethods) {
+            if (registry.hookProtected(
+                    m,
+                    "SystemUI:HeadsUpCoordinator.onHeadsUpStateChanged/${m.parameterCount}",
+                    XposedInterface.Hooker { chain ->
+                        HeadsUpAntiPeepController.enterHeadsUpStateChangedGuard()
+                        try {
+                            chain.proceed()
+                        } finally {
+                            HeadsUpAntiPeepController.exitHeadsUpStateChangedGuard()
+                        }
+                    },
+                )
+            ) {
+                stateChangedGuarded = true
+            }
+        }
+        if (stateChangedGuarded) {
+            ModuleLog.i(
+                "[SystemUI] Guarded ${hunChangedListenerClass?.simpleName}.onHeadsUpStateChanged " +
+                    "against premature applyAon2HeadsUp unbind"
+            )
+        }
+
+        // Track explicit cancelHeadsUpBind so abandoned binds release pending-bind guard immediately
+        for (m in registry.findAllMethodsByName(coordClass, "cancelHeadsUpBind").filter { it.parameterCount >= 1 }) {
+            registry.hookProtected(
+                m,
+                "SystemUI:HeadsUpCoordinator.cancelHeadsUpBind/${m.parameterCount}",
+                XposedInterface.Hooker { chain ->
+                    val entry = chain.getArg(0)
+                    val res = chain.proceed()
+                    HeadsUpAntiPeepController.onPendingHeadsUpBindCanceled(entry)
+                    res
+                },
+            )
+        }
+
+        // 5. HeadsUpViewBinder: guarantee FLAG_CONTENT_VIEW_PUBLIC is inflated for protected banners,
+        //    record in-flight binds, and prevent stale unbindHeadsUpView from aborting fresh binds.
         val viewBinderClass = registry.findClassAny(HEADS_UP_VIEW_BINDER_CANDIDATES, classLoader)
         val bindMethods = registry.findAllMethodsByName(viewBinderClass, "bindHeadsUpView")
             .filter { it.parameterCount >= 1 }
@@ -403,6 +471,7 @@ object SystemUiHooks : ScopeHookHandler {
                             HeadsUpAntiPeepController.shouldEnsurePublicContentView(entry)
                         ) {
                             ensurePublicViewRequired(binder, entry)
+                            HeadsUpAntiPeepController.onPendingHeadsUpBind(entry, source = "bindHeadsUpView")
                         }
                         chain.proceed()
                     },
@@ -411,9 +480,21 @@ object SystemUiHooks : ScopeHookHandler {
                 bindHooked = true
             }
         }
+        for (m in registry.findAllMethodsByName(viewBinderClass, "unbindHeadsUpView").filter { it.parameterCount >= 1 }) {
+            registry.hookProtected(
+                m,
+                "SystemUI:HeadsUpViewBinder.unbindHeadsUpView/${m.parameterCount}",
+                XposedInterface.Hooker { chain ->
+                    val entry = chain.getArg(0)
+                    if (HeadsUpAntiPeepController.shouldSuppressUnbindHeadsUpView(entry)) {
+                        return@Hooker null
+                    }
+                    chain.proceed()
+                },
+            )
+        }
         if (!bindHooked) {
             // HyperOS 4 inlines HeadsUpViewBinder.bindHeadsUpView into HeadsUpCoordinator.bindForAsyncHeadsUp(PostedEntry)
-            val coordClass = registry.findClassAny(HEADS_UP_COORDINATOR_CANDIDATES, classLoader)
             val asyncBindMethods = registry.findAllMethodsByName(coordClass, "bindForAsyncHeadsUp")
                 .filter { it.parameterCount >= 1 }
             for (m in asyncBindMethods) {
@@ -434,6 +515,7 @@ object SystemUiHooks : ScopeHookHandler {
                                     HeadsUpAntiPeepController.shouldEnsurePublicContentView(entry)
                                 ) {
                                     ensurePublicViewRequired(binder, entry)
+                                    HeadsUpAntiPeepController.onPendingHeadsUpBind(entry, source = "bindForAsyncHeadsUp")
                                 }
                             }
                             chain.proceed()
@@ -668,7 +750,9 @@ object SystemUiHooks : ScopeHookHandler {
                 dispatchTouchMethod,
                 "SystemUI:NotificationShadeWindowView.dispatchTouchEvent",
                 XposedInterface.Hooker { chain ->
-                    if (LockscreenRevealController.isAwaitingTimedOutRetry) {
+                    if (LockscreenRevealController.isAwaitingTimedOutRetry ||
+                        LockscreenRevealController.isAwaitingLockscreenScan
+                    ) {
                         LockscreenRevealController.onLockscreenTouchEvent(
                             chain.getArg(0) as? android.view.MotionEvent
                         )
@@ -693,7 +777,9 @@ object SystemUiHooks : ScopeHookHandler {
                     interceptMethod,
                     "SystemUI:NotificationStackScrollLayout.onInterceptTouchEvent",
                     XposedInterface.Hooker { chain ->
-                        if (LockscreenRevealController.isAwaitingTimedOutRetry) {
+                        if (LockscreenRevealController.isAwaitingTimedOutRetry ||
+                            LockscreenRevealController.isAwaitingLockscreenScan
+                        ) {
                             LockscreenRevealController.onLockscreenTouchEvent(
                                 chain.getArg(0) as? android.view.MotionEvent
                             )

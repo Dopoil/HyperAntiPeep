@@ -248,8 +248,13 @@ object XposedServiceManager {
             AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.first,
             AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.last,
         )
+        val lowLightBrightness = snapshot.lowLightFillMaxBrightness.coerceIn(
+            AntiPeepConfig.LOW_LIGHT_FILL_BRIGHTNESS_RANGE.first,
+            AntiPeepConfig.LOW_LIGHT_FILL_BRIGHTNESS_RANGE.last,
+        )
         return snapshot.copy(
             lockscreenAuthTimeoutMs = lockscreenAuthTimeout,
+            lowLightFillMaxBrightness = lowLightBrightness,
             recheckIntervalMs = recheck,
             backoffMaxMs = backoffMax,
             hideGraceMs = hideGrace,

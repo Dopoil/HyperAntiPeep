@@ -607,7 +607,6 @@ internal class YuNetFaceDetector(
         const val DEFAULT_SCORE_THRESHOLD: Float = 0.55f
         const val DEFAULT_NMS_THRESHOLD: Float = 0.30f
         private const val DEFAULT_LOW_LIGHT_MEAN_Y: Float = 68f
-        private const val DEFAULT_LOW_LIGHT_GAMMA: Float = 0.70f
         private const val TOP_K: Int = 5000
 
         private const val MIN_WORK_CONV1X1 = 8192
@@ -615,9 +614,13 @@ internal class YuNetFaceDetector(
         private const val MIN_WORK_STRIDE2 = 8192
 
         private val IDENTITY_FLOAT_LUT = FloatArray(256) { it.toFloat() }
-        private val GAMMA_FLOAT_LUT = FloatArray(256) { v ->
-            (255.0 * (v / 255.0).pow(DEFAULT_LOW_LIGHT_GAMMA.toDouble())).toFloat()
-        }
+        private val ADAPTIVE_LUT_SCRATCH = ThreadLocal.withInitial { FloatArray(256) }
+
+        private data class LumaStats(
+            val meanY: Float,
+            val p02: Int,
+            val p98: Int,
+        )
 
         private fun fastSigmoid(x: Float): Float {
             if (x <= -88f) return 0f
@@ -746,8 +749,19 @@ internal class YuNetFaceDetector(
                 "Unsupported rotationCw: $rotationCw"
             }
 
-            val lut = if (applyLowLightGamma && sampleMeanY(yPlane, srcW, srcH, yRowStride, yPixelStride) < lowLightMeanY) {
-                GAMMA_FLOAT_LUT
+            val lut = if (applyLowLightGamma) {
+                val stats = sampleLumaStats(yPlane, srcW, srcH, yRowStride, yPixelStride)
+                if (stats.meanY < lowLightMeanY) {
+                    LowLightPolicy.buildAdaptiveLowLightLut(
+                        meanY = stats.meanY,
+                        p02 = stats.p02,
+                        p98 = stats.p98,
+                        lowLightThreshold = lowLightMeanY,
+                        outLut = ADAPTIVE_LUT_SCRATCH.get(),
+                    )
+                } else {
+                    IDENTITY_FLOAT_LUT
+                }
             } else {
                 IDENTITY_FLOAT_LUT
             }
@@ -803,13 +817,14 @@ internal class YuNetFaceDetector(
             return out
         }
 
-        private fun sampleMeanY(
+        private fun sampleLumaStats(
             yPlane: ByteArray,
             srcW: Int,
             srcH: Int,
             yRowStride: Int,
             yPixelStride: Int,
-        ): Float {
+        ): LumaStats {
+            val hist = IntArray(256)
             val stepY = max(1, srcH / 16)
             val stepX = max(1, srcW / 16)
             var sum = 0L
@@ -819,13 +834,34 @@ internal class YuNetFaceDetector(
                 val rowOff = sy * yRowStride
                 var sx = 0
                 while (sx < srcW) {
-                    sum += yPlane[rowOff + sx * yPixelStride].toInt() and 0xFF
+                    val v = yPlane[rowOff + sx * yPixelStride].toInt() and 0xFF
+                    hist[v]++
+                    sum += v
                     count++
                     sx += stepX
                 }
                 sy += stepY
             }
-            return if (count == 0) 128f else sum.toFloat() / count.toFloat()
+            if (count == 0) return LumaStats(meanY = 128f, p02 = 0, p98 = 255)
+            val mean = sum.toFloat() / count.toFloat()
+            val targetLow = max(1, (count * 2) / 100)
+            val targetHigh = max(1, (count * 98) / 100)
+            var acc = 0
+            var p02 = 0
+            var p98 = 255
+            var foundLow = false
+            for (v in 0..255) {
+                acc += hist[v]
+                if (!foundLow && acc >= targetLow) {
+                    p02 = v
+                    foundLow = true
+                }
+                if (acc >= targetHigh) {
+                    p98 = v
+                    break
+                }
+            }
+            return LumaStats(meanY = mean, p02 = p02, p98 = p98)
         }
     }
 }

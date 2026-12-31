@@ -22,6 +22,7 @@ interface FaceAuthListener {
     fun onFailed()
     fun onError(errorCode: Int, errString: CharSequence?)
     fun onMultiFaceHint() = Unit
+    fun onLowLightHint(code: Int) = Unit
 }
 
 interface FaceAuthBackend {
@@ -517,12 +518,16 @@ class MiuiFaceAuthBackend(
                 override fun onAuthenticationHelp(helpCode: Int, helpString: CharSequence?) {
                     if (helpCode == AntiPeepProtocol.MIUI_FACE_ACQUIRED_MULTI_FACE) {
                         listener.onMultiFaceHint()
+                    } else if (AntiPeepProtocol.isLowLightAcquiredHint(helpCode, helpString)) {
+                        listener.onLowLightHint(helpCode)
                     }
                 }
 
                 override fun onAuthenticationAcquired(acquireInfo: Int) {
                     if (acquireInfo == AntiPeepProtocol.MIUI_FACE_ACQUIRED_MULTI_FACE) {
                         listener.onMultiFaceHint()
+                    } else if (AntiPeepProtocol.isLowLightAcquiredHint(acquireInfo)) {
+                        listener.onLowLightHint(acquireInfo)
                     }
                 }
             }

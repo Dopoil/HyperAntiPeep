@@ -306,4 +306,80 @@ class LockscreenRevealStateMachineTest {
             )
         )
     }
+
+    @Test
+    fun stage2TimeoutGraceAndDarkRevealUserActivityRenewalAreStrictlyBounded() {
+        // Stage 2 timeout grace: granted ONLY once when CHECKING and Stage 1 already matched
+        assertTrue(
+            LockscreenRevealStateMachine.shouldGrantStage2TimeoutGrace(
+                currentState = LockscreenRevealStateMachine.State.CHECKING,
+                stage2FreezeActive = true,
+                graceAlreadyGranted = false,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.shouldGrantStage2TimeoutGrace(
+                currentState = LockscreenRevealStateMachine.State.CHECKING,
+                stage2FreezeActive = true,
+                graceAlreadyGranted = true,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.shouldGrantStage2TimeoutGrace(
+                currentState = LockscreenRevealStateMachine.State.CHECKING,
+                stage2FreezeActive = false,
+                graceAlreadyGranted = false,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.shouldGrantStage2TimeoutGrace(
+                currentState = LockscreenRevealStateMachine.State.REVEALED_GUARDING,
+                stage2FreezeActive = true,
+                graceAlreadyGranted = false,
+            )
+        )
+
+        // Single zero-WakeLock PowerManager.userActivity renewal on first dark-room reveal only
+        assertTrue(
+            LockscreenRevealStateMachine.shouldExtendLockscreenTimeoutOnReveal(
+                previousState = LockscreenRevealStateMachine.State.CHECKING,
+                newState = LockscreenRevealStateMachine.State.REVEALED_GUARDING,
+                fillLightActive = true,
+                alreadyExtendedThisWake = false,
+            )
+        )
+        assertTrue(
+            LockscreenRevealStateMachine.shouldExtendLockscreenTimeoutOnReveal(
+                previousState = LockscreenRevealStateMachine.State.CHECKING,
+                newState = LockscreenRevealStateMachine.State.REVEALED_ONCE,
+                fillLightActive = true,
+                alreadyExtendedThisWake = false,
+            )
+        )
+        // Bright rooms (fillLightActive == false), repeat renewals, or mid-session re-reveals NEVER extend
+        assertFalse(
+            LockscreenRevealStateMachine.shouldExtendLockscreenTimeoutOnReveal(
+                previousState = LockscreenRevealStateMachine.State.CHECKING,
+                newState = LockscreenRevealStateMachine.State.REVEALED_GUARDING,
+                fillLightActive = false,
+                alreadyExtendedThisWake = false,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.shouldExtendLockscreenTimeoutOnReveal(
+                previousState = LockscreenRevealStateMachine.State.CHECKING,
+                newState = LockscreenRevealStateMachine.State.REVEALED_GUARDING,
+                fillLightActive = true,
+                alreadyExtendedThisWake = true,
+            )
+        )
+        assertFalse(
+            LockscreenRevealStateMachine.shouldExtendLockscreenTimeoutOnReveal(
+                previousState = LockscreenRevealStateMachine.State.HIDDEN_GUARDING,
+                newState = LockscreenRevealStateMachine.State.REVEALED_GUARDING,
+                fillLightActive = true,
+                alreadyExtendedThisWake = false,
+            )
+        )
+    }
 }

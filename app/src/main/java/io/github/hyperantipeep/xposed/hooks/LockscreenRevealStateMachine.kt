@@ -316,9 +316,41 @@ internal class LockscreenRevealStateMachine {
 
     companion object {
         const val DEFAULT_TIMED_OUT_RETRY_COOLDOWN_MS = 2_000L
+        const val STAGE2_IN_FLIGHT_TIMEOUT_GRACE_MS = 1_800L
         const val REDACTION_TYPE_NONE = 0
         const val REDACTION_TYPE_PUBLIC = 1
         const val REDACTION_TYPE_OTP = 2
+
+        /**
+         * Grants a single bounded grace extension when the lockscreen auth timeout fires right
+         * while Stage 1 (`MiuiFaceManager`) has already verified the owner (e.g. a late pickup
+         * rescued mid-ramp-down) and Stage 2 YuNet is completing (~800ms). Idle desks never
+         * trigger this grace so standby power remains strictly bounded.
+         */
+        fun shouldGrantStage2TimeoutGrace(
+            currentState: State,
+            stage2FreezeActive: Boolean,
+            graceAlreadyGranted: Boolean,
+        ): Boolean {
+            return currentState == State.CHECKING && stage2FreezeActive && !graceAlreadyGranted
+        }
+
+        /**
+         * Determines whether transitioning to revealed on the lockscreen should issue a single
+         * zero-WakeLock `PowerManager.userActivity()` renewal so HyperOS's fixed ~10s lockscreen
+         * sleep clock (~8s auto-DIM) restarts from the moment dark-room notifications actually
+         * reveal for reading, preventing abrupt system DIM from cutting off reading & ramp-down.
+         */
+        fun shouldExtendLockscreenTimeoutOnReveal(
+            previousState: State,
+            newState: State,
+            fillLightActive: Boolean,
+            alreadyExtendedThisWake: Boolean,
+        ): Boolean {
+            if (alreadyExtendedThisWake || !fillLightActive) return false
+            return previousState == State.CHECKING &&
+                (newState == State.REVEALED_GUARDING || newState == State.REVEALED_ONCE)
+        }
 
         /**
          * Returns `true` when [currentPostTimes] contains either a brand-new notification key or

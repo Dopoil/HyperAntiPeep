@@ -1,28 +1,24 @@
 package io.github.hyperantipeep.ui
 
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MonitorHeart
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -33,22 +29,49 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.github.hyperantipeep.config.BottomBarStyle
+import io.github.hyperantipeep.config.UiAppearanceManager
+import io.github.hyperantipeep.config.UiAppearanceSnapshot
 import io.github.hyperantipeep.data.HyperOsDiagnostics
 import io.github.hyperantipeep.service.XposedServiceManager
 import io.github.hyperantipeep.ui.components.AppPickerSheet
 import io.github.hyperantipeep.ui.tabs.DiagnosticsTab
 import io.github.hyperantipeep.ui.tabs.OverviewTab
+import io.github.hyperantipeep.ui.tabs.SettingsTab
 import io.github.hyperantipeep.ui.tabs.StrategyTab
 import io.github.hyperantipeep.ui.theme.HyperAntiPeepTheme
+import io.github.hyperantipeep.ui.theme.LocalGlassBackdrop
+import io.github.hyperantipeep.ui.theme.LocalIsDarkUi
+import io.github.hyperantipeep.ui.theme.resolveIsDarkTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
+import top.yukonga.miuix.kmp.basic.FloatingNavigationBarItem
+import top.yukonga.miuix.kmp.basic.FloatingToolbarDefaults
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.SnackbarHost
+import top.yukonga.miuix.kmp.basic.SnackbarHostState
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurDefaults
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationItem
+import top.yukonga.miuix.kmp.material.EdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassShape
+import top.yukonga.miuix.kmp.material.edgeStroke
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private enum class ControlPanelTab(
     val label: String,
@@ -57,6 +80,7 @@ private enum class ControlPanelTab(
     OVERVIEW("总览", Icons.Rounded.Shield),
     STRATEGY("调优", Icons.Rounded.Tune),
     DIAGNOSTICS("诊断", Icons.Rounded.MonitorHeart),
+    SETTINGS("设置", Icons.Rounded.Settings),
 }
 
 class MainActivity : ComponentActivity() {
@@ -64,18 +88,32 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         XposedServiceManager.init(applicationContext)
+        UiAppearanceManager.init(applicationContext)
 
         setContent {
-            HyperAntiPeepTheme {
-                HyperAntiPeepControlPanel()
+            val appearance by UiAppearanceManager.appearanceState.collectAsState()
+            val isDark = resolveIsDarkTheme(appearance.themeMode)
+
+            LaunchedEffect(isDark) {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+            }
+
+            HyperAntiPeepTheme(appearance = appearance) {
+                HyperAntiPeepControlPanel(appearance = appearance)
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HyperAntiPeepControlPanel() {
+private fun HyperAntiPeepControlPanel(
+    appearance: UiAppearanceSnapshot,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
@@ -84,8 +122,13 @@ private fun HyperAntiPeepControlPanel() {
     val serviceState by XposedServiceManager.serviceState.collectAsState()
     val config by XposedServiceManager.configState.collectAsState()
 
-    var currentTab by rememberSaveable { mutableStateOf(ControlPanelTab.OVERVIEW) }
+    val pagerState = rememberPagerState(
+        initialPage = 0,
+        pageCount = { ControlPanelTab.entries.size },
+    )
+    val currentTab = ControlPanelTab.entries[pagerState.currentPage.coerceIn(0, ControlPanelTab.entries.lastIndex)]
     var showAppPicker by rememberSaveable { mutableStateOf(false) }
+
     var envSnapshot by remember {
         mutableStateOf(
             HyperOsDiagnostics.inspect(
@@ -152,100 +195,213 @@ private fun HyperAntiPeepControlPanel() {
         }
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "澎湃防偷窥 Pro",
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                ),
+    val navigateToTab: (ControlPanelTab) -> Unit = { target ->
+        coroutineScope.launch {
+            pagerState.animateScrollToPage(target.ordinal)
+        }
+    }
+
+    val shaderSupported = isRuntimeShaderSupported()
+    val rootBackdrop = if (shaderSupported) {
+        rememberLayerBackdrop(backgroundColor = MiuixTheme.colorScheme.surface)
+    } else {
+        null
+    }
+
+    val glassNavItems = remember {
+        ControlPanelTab.entries.map { tab ->
+            GlassNavigationItem(
+                icon = tab.icon,
+                label = tab.label,
             )
-        },
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        bottomBar = {
-            NavigationBar {
-                ControlPanelTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = { currentTab = tab },
-                        icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = tab.label,
+        }
+    }
+
+    CompositionLocalProvider(LocalGlassBackdrop provides rootBackdrop) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = MiuixTheme.colorScheme.surface,
+            snackbarHost = {
+                SnackbarHost(
+                    state = snackbarHostState,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            },
+            bottomBar = {
+                FloatingControlBottomBar(
+                    style = appearance.bottomBarStyle,
+                    items = glassNavItems,
+                    selectedIndex = pagerState.currentPage,
+                    backdrop = rootBackdrop,
+                    onSelect = { idx ->
+                        ControlPanelTab.entries.getOrNull(idx)?.let(navigateToTab)
+                    },
+                )
+            },
+        ) { innerPadding ->
+            val bottomBarClearance = innerPadding.calculateBottomPadding()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (rootBackdrop != null) Modifier.layerBackdrop(rootBackdrop) else Modifier),
+            ) {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                    beyondViewportPageCount = 1,
+                ) { pageIndex ->
+                    when (ControlPanelTab.entries[pageIndex]) {
+                        ControlPanelTab.OVERVIEW -> {
+                            OverviewTab(
+                                config = config,
+                                serviceState = serviceState,
+                                envSnapshot = envSnapshot,
+                                bottomBarPadding = bottomBarClearance,
+                                onUpdateConfig = { transform -> XposedServiceManager.updateConfig(transform) },
+                                onOpenAppPicker = { showAppPicker = true },
+                                onNavigateDiagnostics = { navigateToTab(ControlPanelTab.DIAGNOSTICS) },
+                                onShowMessage = showMessage,
                             )
-                        },
-                        label = { Text(tab.label) },
-                    )
+                        }
+
+                        ControlPanelTab.STRATEGY -> {
+                            StrategyTab(
+                                config = config,
+                                bottomBarPadding = bottomBarClearance,
+                                onUpdateConfig = { transform -> XposedServiceManager.updateConfig(transform) },
+                                onShowMessage = showMessage,
+                            )
+                        }
+
+                        ControlPanelTab.DIAGNOSTICS -> {
+                            DiagnosticsTab(
+                                serviceState = serviceState,
+                                envSnapshot = envSnapshot,
+                                bottomBarPadding = bottomBarClearance,
+                                onRefresh = {
+                                    XposedServiceManager.refreshServiceState()
+                                    refreshEnvironment(true)
+                                    showMessage("已刷新框架与系统环境状态")
+                                },
+                                onRequestMissingScopes = {
+                                    XposedServiceManager.requestScopes(serviceState.missingAllScopes)
+                                },
+                                onShowMessage = showMessage,
+                            )
+                        }
+
+                        ControlPanelTab.SETTINGS -> {
+                            SettingsTab(
+                                config = config,
+                                appearance = appearance,
+                                bottomBarPadding = bottomBarClearance,
+                                onUpdateConfig = { transform -> XposedServiceManager.updateConfig(transform) },
+                                onUpdateAppearance = { transform -> UiAppearanceManager.update(transform) },
+                                onResetConfigDefaults = {
+                                    XposedServiceManager.resetToDefaults()
+                                    showMessage("已恢复全部默认功能配置")
+                                },
+                                onResetAppearanceDefaults = {
+                                    UiAppearanceManager.resetToDefaults()
+                                },
+                                onShowMessage = showMessage,
+                            )
+                        }
+                    }
                 }
             }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when (currentTab) {
-                ControlPanelTab.OVERVIEW -> {
-                    OverviewTab(
-                        config = config,
-                        serviceState = serviceState,
-                        envSnapshot = envSnapshot,
-                        onUpdateConfig = { transform -> XposedServiceManager.updateConfig(transform) },
-                        onOpenAppPicker = { showAppPicker = true },
-                        onNavigateDiagnostics = { currentTab = ControlPanelTab.DIAGNOSTICS },
-                        onShowMessage = showMessage,
-                    )
-                }
 
-                ControlPanelTab.STRATEGY -> {
-                    StrategyTab(
-                        config = config,
-                        onUpdateConfig = { transform -> XposedServiceManager.updateConfig(transform) },
-                        onShowMessage = showMessage,
-                    )
-                }
+            AppPickerSheet(
+                show = showAppPicker,
+                filterMode = config.appFilterMode,
+                selectedPackages = config.filteredPackages,
+                onSelectionChanged = { updated ->
+                    XposedServiceManager.updateConfig { it.copy(filteredPackages = updated) }
+                },
+                onDismiss = { showAppPicker = false },
+            )
+        }
+    }
+}
 
-                ControlPanelTab.DIAGNOSTICS -> {
-                    DiagnosticsTab(
-                        config = config,
-                        serviceState = serviceState,
-                        envSnapshot = envSnapshot,
-                        onRefresh = {
-                            XposedServiceManager.refreshServiceState()
-                            refreshEnvironment(true)
-                            showMessage("已刷新框架与系统环境状态")
-                        },
-                        onRequestMissingScopes = {
-                            XposedServiceManager.requestScopes(serviceState.missingAllScopes)
-                        },
-                        onUpdateConfig = { transform -> XposedServiceManager.updateConfig(transform) },
-                        onResetDefaults = {
-                            XposedServiceManager.resetToDefaults()
-                            showMessage("已恢复全部默认配置")
-                        },
-                        onShowMessage = showMessage,
+@Composable
+private fun FloatingControlBottomBar(
+    style: BottomBarStyle,
+    items: List<GlassNavigationItem>,
+    selectedIndex: Int,
+    backdrop: LayerBackdrop?,
+    onSelect: (Int) -> Unit,
+) {
+    val isDark = LocalIsDarkUi.current
+    val shaderSupported = isRuntimeShaderSupported()
+    val blurReady = shaderSupported && backdrop != null
+
+    when (style) {
+        BottomBarStyle.LIQUID_GLASS -> {
+            GlassNavigationBar(
+                items = items,
+                selectedIndex = selectedIndex,
+                onSelect = onSelect,
+                backdrop = if (blurReady) backdrop else null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp),
+            )
+        }
+
+        BottomBarStyle.FROSTED_GLASS -> {
+            val radius = FloatingToolbarDefaults.CornerRadius
+            val surfaceShape = remember(radius) { GlassShape(radius) }
+            val stroke = if (isDark) EdgeStrokes.MiddleDark else EdgeStrokes.MiddleLight
+            val barColor = if (blurReady) Color.Transparent else MiuixTheme.colorScheme.surfaceContainer
+
+            FloatingNavigationBar(
+                modifier = if (blurReady) {
+                    Modifier
+                        .textureBlur(
+                            backdrop = backdrop,
+                            shape = surfaceShape,
+                            blurRadius = 25f,
+                            colors = BlurDefaults.blurColors(
+                                blendColors = listOf(
+                                    BlendColorEntry(
+                                        color = MiuixTheme.colorScheme.surfaceContainer.copy(alpha = 0.65f),
+                                    ),
+                                ),
+                            ),
+                        )
+                        .edgeStroke(surfaceShape, stroke)
+                } else {
+                    Modifier
+                },
+                color = barColor,
+                cornerRadius = radius,
+            ) {
+                items.forEachIndexed { index, item ->
+                    FloatingNavigationBarItem(
+                        selected = selectedIndex == index,
+                        onClick = { onSelect(index) },
+                        icon = item.icon,
+                        label = item.label.orEmpty(),
                     )
                 }
             }
         }
-    }
 
-    if (showAppPicker) {
-        AppPickerSheet(
-            filterMode = config.appFilterMode,
-            selectedPackages = config.filteredPackages,
-            onSelectionChanged = { updated ->
-                XposedServiceManager.updateConfig { it.copy(filteredPackages = updated) }
-            },
-            onDismiss = { showAppPicker = false },
-        )
+        BottomBarStyle.SOLID_FLOATING -> {
+            FloatingNavigationBar(
+                color = MiuixTheme.colorScheme.surfaceContainer,
+                cornerRadius = FloatingToolbarDefaults.CornerRadius,
+            ) {
+                items.forEachIndexed { index, item ->
+                    FloatingNavigationBarItem(
+                        selected = selectedIndex == index,
+                        onClick = { onSelect(index) },
+                        icon = item.icon,
+                        label = item.label.orEmpty(),
+                    )
+                }
+            }
+        }
     }
 }

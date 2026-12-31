@@ -34,9 +34,38 @@ internal object HeadsUpAntiPeepPolicy {
     const val AON_RESULT_ARRAY_LEN = 14
     const val AON_RESULT_FACE_COUNT_INDEX = 6
     const val FLAG_CONTENT_VIEW_PUBLIC = 8
+    const val PENDING_BIND_TTL_MS = 1_500L
+    const val DEFERRED_TEARDOWN_CHECK_DELAY_MS = 350L
 
     fun isHeadsUpProtectionActive(config: ConfigSnapshot): Boolean {
         return config.masterEnabled && config.headsUpEnabled
+    }
+
+    /**
+     * Keeps the active anti-peep state and `HeadsUpSensitiveManager.shouldHide` intact while any
+     * heads-up banner is either visible or mid-way through asynchronous `HeadsUpViewBinder`
+     * inflation (~80-150ms), preventing rapid-fire teardown races from swallowing new banners.
+     */
+    fun shouldDeferTeardown(
+        activeEntryCount: Int,
+        activePendingBindCount: Int,
+    ): Boolean {
+        return activeEntryCount > 0 || activePendingBindCount > 0
+    }
+
+    /**
+     * Protects an in-flight `HeadsUpViewBinder.bindHeadsUpView` callback from being aborted by a
+     * stale `unbindHeadsUpView(entry)` triggered by the previous banner's dismissal for the same key.
+     */
+    fun shouldSuppressStaleUnbind(
+        entryKey: String?,
+        pendingBindStartedAtMs: Long?,
+        nowMs: Long,
+        ttlMs: Long = PENDING_BIND_TTL_MS,
+    ): Boolean {
+        if (entryKey.isNullOrEmpty() || pendingBindStartedAtMs == null) return false
+        val age = nowMs - pendingBindStartedAtMs
+        return age in 0L..ttlMs
     }
 
     /**
@@ -129,14 +158,19 @@ object HeadsUpAntiPeepController {
 
     // Main-thread guarded state
     private val activeHeadsUpEntries = LinkedHashMap<String, TrackedHeadsUpEntry>()
+    private val pendingBindingKeys = LinkedHashMap<String, Long>()
+    private val headsUpStateChangedGuardDepth = ThreadLocal.withInitial { 0 }
     private var activeSessionToken: Binder? = null
     private var activeSessionUserId: Int = 0
     private var pendingUserIdHint: Int = 0
     private var latestShouldHide: Boolean? = null
 
-    // Cached reflection method
+    // Cached reflection methods
     @Volatile
     private var invalidateListMethod: Method? = null
+
+    @Volatile
+    private var getHeadsUpEntryMethod: Method? = null
 
     private val staleSweepRunnable = object : Runnable {
         override fun run() {
@@ -147,9 +181,21 @@ object HeadsUpAntiPeepController {
         }
     }
 
+    private val deferredTeardownRunnable = Runnable {
+        pruneExpiredPendingBindsLocked()
+        if (HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeHeadsUpEntries.size, pendingBindingKeys.size)) {
+            if (activeHeadsUpEntries.isEmpty() && pendingBindingKeys.isNotEmpty()) {
+                scheduleDeferredTeardownCheckLocked()
+            }
+        } else {
+            teardownIfNoActiveHeadsUpLocked("pending_bind_expired")
+        }
+    }
+
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                ScreenFillLightController.onScreenOff()
                 onAllHeadsUpCleared("screen_off")
             }
         }
@@ -182,6 +228,7 @@ object HeadsUpAntiPeepController {
             }.getOrNull()
         }
         SystemUiEngineHost.ensureStarted(contextRef)
+        ScreenFillLightController.ensureInitialized(contextRef)
         registerScreenOffReceiverIfNeeded()
     }
 
@@ -236,8 +283,34 @@ object HeadsUpAntiPeepController {
         ensureNativeSettingInitialized(manager)
     }
 
+    /**
+     * Thread-local re-entry guard installed around HyperOS's
+     * `HeadsUpCoordinator$mOnHeadsUpChangedListener$1.onHeadsUpStateChanged(entry, isHeadsUp)`.
+     *
+     * HyperOS's native AON patch checks `shouldApplyAON(entry)` BEFORE checking `if (!isHeadsUp)`
+     * and `entry.row.mHeadsupDisappearRunning`, immediately calling `unbindHeadsUpView(entry)` ->
+     * `abortBindCallback(entry)` on BOTH banner arrival and retraction. Returning `false` from
+     * `shouldApplyAON` exclusively inside that listener restores stock AOSP lifecycle semantics so
+     * in-flight rapid-fire binds are never aborted and lifetime extensions still end cleanly.
+     */
+    fun enterHeadsUpStateChangedGuard() {
+        headsUpStateChangedGuardDepth.set((headsUpStateChangedGuardDepth.get() ?: 0) + 1)
+    }
+
+    fun exitHeadsUpStateChangedGuard() {
+        val next = ((headsUpStateChangedGuardDepth.get() ?: 0) - 1).coerceAtLeast(0)
+        headsUpStateChangedGuardDepth.set(next)
+    }
+
+    private fun isInHeadsUpStateChangedGuard(): Boolean {
+        return (headsUpStateChangedGuardDepth.get() ?: 0) > 0
+    }
+
     fun evaluateShouldApplyAon(manager: Any, entry: Any?): Boolean {
         onHeadsUpSensitiveManagerSeen(manager)
+        if (isInHeadsUpStateChangedGuard()) {
+            return false
+        }
         val cfg = RemoteConfigClient.currentFresh()
         if (!isHeadsUpActive(cfg) || entry == null) {
             return false
@@ -319,9 +392,70 @@ object HeadsUpAntiPeepController {
         onHeadsUpSensitiveManagerSeen(manager)
         if (!isHeadsUpActive()) return
         val userId = NotificationCompatExtractor.extractUserId(entry)
+        val key = NotificationCompatExtractor.extractKey(entry)
         runOnMain {
             pendingUserIdHint = userId
+            if (key != null) {
+                recordPendingBindLocked(key, source = "requestAonResult")
+            }
+            if (HookRegistry.getFieldValue(manager, "shouldHide") == null && latestShouldHide != null) {
+                HookRegistry.setFieldValue(manager, "shouldHide", java.lang.Boolean.valueOf(latestShouldHide!!))
+            }
         }
+    }
+
+    /**
+     * Records that a protected heads-up entry has entered asynchronous `HeadsUpViewBinder`
+     * inflation (`bindHeadsUpView` / `bindForAsyncHeadsUp`) so neither stale `unbindHeadsUpView`
+     * nor previous-banner teardown can abort or wipe state before `showNotification` fires.
+     */
+    fun onPendingHeadsUpBind(entry: Any?, source: String) {
+        if (entry == null || !isHeadsUpActive()) return
+        val key = NotificationCompatExtractor.extractKey(entry) ?: return
+        val userId = NotificationCompatExtractor.extractUserId(entry)
+        runOnMain {
+            pendingUserIdHint = userId
+            recordPendingBindLocked(key, source = source)
+            headsUpSensitiveManagerRef?.let { mgr ->
+                if (HookRegistry.getFieldValue(mgr, "shouldHide") == null) {
+                    val effective = latestShouldHide ?: true
+                    latestShouldHide = effective
+                    HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.valueOf(effective))
+                }
+            }
+        }
+    }
+
+    fun onPendingHeadsUpBindCanceled(entry: Any?) {
+        if (entry == null) return
+        val key = NotificationCompatExtractor.extractKey(entry) ?: return
+        runOnMain {
+            if (pendingBindingKeys.remove(key) != null) {
+                ModuleLog.d("[SystemUI] Pending heads-up bind canceled: key=$key pending=${pendingBindingKeys.size}")
+                teardownIfNoActiveHeadsUpLocked("bind_canceled")
+            }
+        }
+    }
+
+    /**
+     * Prevents a stale `HeadsUpViewBinder.unbindHeadsUpView(entry)` (triggered by the previous
+     * banner ending for the same key) from calling `abortBindCallback(entry)` on a newer
+     * rapid-fire notification that is actively binding right now.
+     */
+    fun shouldSuppressUnbindHeadsUpView(entry: Any?): Boolean {
+        if (entry == null || !isHeadsUpActive()) return false
+        if (Looper.myLooper() != Looper.getMainLooper()) return false
+        val key = NotificationCompatExtractor.extractKey(entry) ?: return false
+        val startedAt = pendingBindingKeys[key] ?: return false
+        val suppress = HeadsUpAntiPeepPolicy.shouldSuppressStaleUnbind(
+            entryKey = key,
+            pendingBindStartedAtMs = startedAt,
+            nowMs = SystemClock.elapsedRealtime(),
+        )
+        if (suppress) {
+            ModuleLog.d("[SystemUI] Suppressed stale unbindHeadsUpView for actively binding key=$key")
+        }
+        return suppress
     }
 
     /**
@@ -343,6 +477,7 @@ object HeadsUpAntiPeepController {
         }
 
         val userId = NotificationCompatExtractor.extractUserId(entry)
+        val key = NotificationCompatExtractor.extractKey(entry)
         val aonManager = HookRegistry.getFieldValue(manager, "aonManager") ?: miAonManagerRef
         if (aonManager != null) {
             miAonManagerRef = aonManager
@@ -353,6 +488,9 @@ object HeadsUpAntiPeepController {
             refreshPurgeRunnable(manager)
             runOnMain {
                 pendingUserIdHint = userId
+                if (key != null) {
+                    recordPendingBindLocked(key, source = "inlinedRequestReuse")
+                }
                 startOrKeepSessionLocked(userId)
             }
             return true
@@ -377,6 +515,9 @@ object HeadsUpAntiPeepController {
 
         runOnMain {
             pendingUserIdHint = userId
+            if (key != null) {
+                recordPendingBindLocked(key, source = "inlinedRequestFresh")
+            }
             if (activeHeadsUpEntries.isEmpty() && latestShouldHide == null) {
                 latestShouldHide = true
                 HookRegistry.setFieldValue(manager, "shouldHide", java.lang.Boolean.TRUE)
@@ -405,7 +546,8 @@ object HeadsUpAntiPeepController {
         val listener = HookRegistry.getFieldValue(manager, "aonResultListener")
 
         runOnMain {
-            if (!isHeadsUpActive() || activeHeadsUpEntries.isEmpty()) {
+            pruneExpiredPendingBindsLocked()
+            if (!isHeadsUpActive() || !HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeHeadsUpEntries.size, pendingBindingKeys.size)) {
                 if (aonManager != null && listener != null) {
                     @Suppress("UNCHECKED_CAST")
                     val listeners = HookRegistry.getFieldValue(aonManager, "mAONResultListeners") as? MutableSet<Any>
@@ -420,7 +562,7 @@ object HeadsUpAntiPeepController {
             } else {
                 ModuleLog.d(
                     "[SystemUI] Keeping live anti-peep session active on inlined unregister " +
-                        "(pinnedHeadsUp=${activeHeadsUpEntries.size})"
+                        "(pinnedHeadsUp=${activeHeadsUpEntries.size}, pendingBind=${pendingBindingKeys.size})"
                 )
             }
         }
@@ -455,6 +597,7 @@ object HeadsUpAntiPeepController {
         HookRegistry.setFieldValue(aonManager, "faceCheckListenerRegistered", true)
 
         runOnMain {
+            val effectiveHide = latestShouldHide ?: true
             if (activeHeadsUpEntries.isEmpty() && latestShouldHide == null) {
                 // Fail-closed on fresh heads-up arrival and release HyperOS's 500ms pre-display
                 // stall immediately as hidden so the banner pops down with 0ms lag, never leaks
@@ -464,6 +607,13 @@ object HeadsUpAntiPeepController {
                     HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.TRUE)
                 }
                 dispatchSyntheticResultToMiAonLocked(shouldHide = true)
+            } else {
+                headsUpSensitiveManagerRef?.let { mgr ->
+                    if (HookRegistry.getFieldValue(mgr, "shouldHide") == null) {
+                        HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.valueOf(effectiveHide))
+                    }
+                }
+                dispatchSyntheticResultToMiAonLocked(shouldHide = effectiveHide)
             }
             startOrKeepSessionLocked(pendingUserIdHint)
         }
@@ -473,7 +623,8 @@ object HeadsUpAntiPeepController {
     fun onEndAonFaceCheck(aonManager: Any): Boolean {
         miAonManagerRef = aonManager
         runOnMain {
-            if (!isHeadsUpActive() || activeHeadsUpEntries.isEmpty()) {
+            pruneExpiredPendingBindsLocked()
+            if (!isHeadsUpActive() || !HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeHeadsUpEntries.size, pendingBindingKeys.size)) {
                 stopSessionLocked("endAONFaceCheck_idle")
                 HookRegistry.setFieldValue(aonManager, "faceCheckListenerRegistered", false)
                 HookRegistry.setFieldValue(aonManager, "startTime", 0L)
@@ -481,7 +632,7 @@ object HeadsUpAntiPeepController {
             } else {
                 ModuleLog.d(
                     "[SystemUI] Keeping live anti-peep session active " +
-                        "(pinnedHeadsUp=${activeHeadsUpEntries.size})"
+                        "(pinnedHeadsUp=${activeHeadsUpEntries.size}, pendingBind=${pendingBindingKeys.size})"
                 )
             }
         }
@@ -490,11 +641,12 @@ object HeadsUpAntiPeepController {
 
     /**
      * Suppresses HyperOS's 1000ms `DELAY_PURGE_AON_RESULT` timer while any protected heads-up
-     * banner is still displayed so real-time anti-peep stays active for the full banner duration.
+     * banner is displayed or mid-bind so real-time anti-peep and `shouldHide` stay intact.
      */
     fun shouldSuppressPurgeRunnable(): Boolean {
         if (!isHeadsUpActive()) return false
-        return activeHeadsUpEntries.isNotEmpty()
+        pruneExpiredPendingBindsLocked()
+        return HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeHeadsUpEntries.size, pendingBindingKeys.size)
     }
 
     fun onHeadsUpShown(rawEntry: Any?) {
@@ -526,6 +678,8 @@ object HeadsUpAntiPeepController {
 
         runOnMain {
             pruneStaleEntriesLocked("onHeadsUpShown")
+            pendingBindingKeys.remove(key)
+            mainHandler.removeCallbacks(deferredTeardownRunnable)
             val alreadyTrackedSameEntry = activeHeadsUpEntries[key]?.entryRef?.get() === entry
             activeHeadsUpEntries[key] = TrackedHeadsUpEntry(
                 entryRef = WeakReference(entry),
@@ -537,6 +691,10 @@ object HeadsUpAntiPeepController {
             mainHandler.postDelayed(staleSweepRunnable, STALE_SWEEP_INTERVAL_MS)
 
             val hideNow = latestShouldHide ?: true
+            ScreenFillLightController.updateHeadsUpState(
+                awaitingVerification = hideNow,
+                verifiedGuarding = !hideNow,
+            )
             if (alreadyTrackedSameEntry && !hideNow) {
                 // Entry is already tracked and revealed; avoid flashing it back to hidden on re-entry.
                 applyHideStateToEntryLocked(entry, shouldHide = false, animated = false)
@@ -571,6 +729,78 @@ object HeadsUpAntiPeepController {
         }
     }
 
+    /**
+     * Handles same-key rapid-fire heads-up updates routed via `BaseHeadsUpManager.updateNotification`
+     * (or `HeadsUpManagerImpl.updateNotification` on HyperOS 4) while the banner is still pinned:
+     * refreshes tracking age, keeps the active session and fill-light synchronized, and preserves
+     * our live hide/reveal state across in-place content re-inflation.
+     */
+    fun onHeadsUpUpdated(manager: Any?, keyOrEntry: Any?, alertAgain: Boolean) {
+        if (keyOrEntry == null || !isHeadsUpActive()) return
+        val key = (keyOrEntry as? String)
+            ?: NotificationCompatExtractor.extractKey(keyOrEntry)
+            ?: return
+
+        runOnMain {
+            pendingBindingKeys.remove(key)
+            val resolvedEntry = resolveEntryFromHeadsUpManager(manager, key)
+                ?: activeHeadsUpEntries[key]?.entryRef?.get()
+                ?: NotificationCompatExtractor.unwrapEntry(keyOrEntry)?.takeIf { it !is String }
+            if (resolvedEntry == null) return@runOnMain
+
+            val alreadyTracked = key in activeHeadsUpEntries
+            if (!alreadyTracked) {
+                if (alertAgain) {
+                    onHeadsUpShown(resolvedEntry)
+                }
+                return@runOnMain
+            }
+
+            val userId = NotificationCompatExtractor.extractUserId(resolvedEntry)
+            activeHeadsUpEntries[key] = TrackedHeadsUpEntry(
+                entryRef = WeakReference(resolvedEntry),
+                addedAtMs = SystemClock.elapsedRealtime(),
+            )
+            pendingUserIdHint = userId
+            startOrKeepSessionLocked(userId)
+            mainHandler.removeCallbacks(deferredTeardownRunnable)
+            mainHandler.removeCallbacks(staleSweepRunnable)
+            mainHandler.postDelayed(staleSweepRunnable, STALE_SWEEP_INTERVAL_MS)
+
+            val hideNow = latestShouldHide ?: true
+            headsUpSensitiveManagerRef?.let { mgr ->
+                HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.valueOf(hideNow))
+            }
+            ScreenFillLightController.updateHeadsUpState(
+                awaitingVerification = hideNow,
+                verifiedGuarding = !hideNow,
+            )
+            applyHideStateToEntryLocked(resolvedEntry, shouldHide = hideNow, animated = false)
+            ModuleLog.d(
+                "[SystemUI] Heads-up updated: key=$key alertAgain=$alertAgain " +
+                    "hideNow=$hideNow active=${activeHeadsUpEntries.size}"
+            )
+        }
+    }
+
+    private fun resolveEntryFromHeadsUpManager(manager: Any?, key: String): Any? {
+        if (manager == null) return null
+        val cachedMethod = getHeadsUpEntryMethod ?: HookRegistry.findMethod(
+            manager.javaClass,
+            "getHeadsUpEntry",
+            String::class.java,
+        )?.also { getHeadsUpEntryMethod = it }
+        if (cachedMethod != null) {
+            val hunEntry = runCatching { cachedMethod.invoke(manager, key) }.getOrNull()
+            if (hunEntry != null) {
+                return NotificationCompatExtractor.unwrapEntry(hunEntry) ?: hunEntry
+            }
+        }
+        val map = HookRegistry.getFieldValue(manager, "mHeadsUpEntryMap") as? Map<*, *>
+        val hunEntry = map?.get(key) ?: return null
+        return NotificationCompatExtractor.unwrapEntry(hunEntry) ?: hunEntry
+    }
+
     fun onHeadsUpRemoved(headsUpEntryOrKey: Any?) {
         if (headsUpEntryOrKey == null) return
         val entry = NotificationCompatExtractor.unwrapEntry(headsUpEntryOrKey)
@@ -585,7 +815,8 @@ object HeadsUpAntiPeepController {
             // so a still-hidden banner never flashes un-redacted while sliding away.
             mainHandler.postDelayed(
                 {
-                    if (key !in activeHeadsUpEntries) {
+                    pruneExpiredPendingBindsLocked()
+                    if (key !in activeHeadsUpEntries && key !in pendingBindingKeys) {
                         val realAppLock = NotificationRevealAnimator.isRealAppLockHidden(removed)
                         NotificationCompatExtractor.setSensitiveFlag(removed, "hideSensitiveByAON", false)
                         NotificationCompatExtractor.setSensitiveFlag(removed, "hideSensitiveByAppLock", realAppLock)
@@ -594,16 +825,23 @@ object HeadsUpAntiPeepController {
                 DISMISS_CLEANUP_DELAY_MS,
             )
             teardownIfNoActiveHeadsUpLocked("headsUpDismissed")
-            ModuleLog.d("[SystemUI] Heads-up removed: key=$key remaining=${activeHeadsUpEntries.size}")
+            ModuleLog.d(
+                "[SystemUI] Heads-up removed: key=$key remaining=${activeHeadsUpEntries.size} " +
+                    "pendingBind=${pendingBindingKeys.size}"
+            )
         }
     }
 
     fun onAllHeadsUpCleared(reason: String) {
         runOnMain {
-            if (activeHeadsUpEntries.isEmpty() && activeSessionToken == null) return@runOnMain
+            if (activeHeadsUpEntries.isEmpty() && pendingBindingKeys.isEmpty() && activeSessionToken == null) {
+                return@runOnMain
+            }
             val snapshot = activeHeadsUpEntries.values.mapNotNull { it.entryRef.get() }
             activeHeadsUpEntries.clear()
+            pendingBindingKeys.clear()
             mainHandler.removeCallbacks(staleSweepRunnable)
+            mainHandler.removeCallbacks(deferredTeardownRunnable)
             for (entry in snapshot) {
                 val realAppLock = NotificationRevealAnimator.isRealAppLockHidden(entry)
                 NotificationCompatExtractor.setSensitiveFlag(entry, "hideSensitiveByAON", false)
@@ -640,10 +878,56 @@ object HeadsUpAntiPeepController {
         }
     }
 
+    private fun recordPendingBindLocked(key: String, source: String) {
+        pruneExpiredPendingBindsLocked()
+        pendingBindingKeys[key] = SystemClock.elapsedRealtime()
+        scheduleDeferredTeardownCheckLocked()
+        ModuleLog.d(
+            "[SystemUI] Pending heads-up bind tracked ($source): key=$key " +
+                "active=${activeHeadsUpEntries.size} pending=${pendingBindingKeys.size}"
+        )
+    }
+
+    private fun pruneExpiredPendingBindsLocked() {
+        if (pendingBindingKeys.isEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        val it = pendingBindingKeys.entries.iterator()
+        while (it.hasNext()) {
+            val age = now - it.next().value
+            if (age < 0L || age > HeadsUpAntiPeepPolicy.PENDING_BIND_TTL_MS) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun scheduleDeferredTeardownCheckLocked() {
+        mainHandler.removeCallbacks(deferredTeardownRunnable)
+        mainHandler.postDelayed(
+            deferredTeardownRunnable,
+            HeadsUpAntiPeepPolicy.DEFERRED_TEARDOWN_CHECK_DELAY_MS,
+        )
+    }
+
     private fun teardownIfNoActiveHeadsUpLocked(reason: String) {
-        if (activeHeadsUpEntries.isNotEmpty()) return
+        pruneExpiredPendingBindsLocked()
+        if (HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeHeadsUpEntries.size, pendingBindingKeys.size)) {
+            if (activeHeadsUpEntries.isEmpty() && pendingBindingKeys.isNotEmpty()) {
+                scheduleDeferredTeardownCheckLocked()
+                ModuleLog.d(
+                    "[SystemUI] Deferred heads-up teardown ($reason): " +
+                        "pendingBind=${pendingBindingKeys.size}"
+                )
+            }
+            return
+        }
         mainHandler.removeCallbacks(staleSweepRunnable)
+        mainHandler.removeCallbacks(deferredTeardownRunnable)
         latestShouldHide = null
+        ScreenFillLightController.updateHeadsUpState(
+            awaitingVerification = false,
+            verifiedGuarding = false,
+            instantDismiss = reason == "screen_off",
+        )
         headsUpSensitiveManagerRef?.let { mgr ->
             HookRegistry.setFieldValue(mgr, "shouldHide", null)
         }
@@ -708,6 +992,10 @@ object HeadsUpAntiPeepController {
         val shouldHide = HeadsUpAntiPeepPolicy.verdictToShouldHide(verdict)
         val changed = latestShouldHide != shouldHide
         latestShouldHide = shouldHide
+        ScreenFillLightController.updateHeadsUpState(
+            awaitingVerification = shouldHide && activeHeadsUpEntries.isNotEmpty(),
+            verifiedGuarding = !shouldHide && activeHeadsUpEntries.isNotEmpty(),
+        )
 
         headsUpSensitiveManagerRef?.let { mgr ->
             HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.valueOf(shouldHide))
@@ -749,6 +1037,10 @@ object HeadsUpAntiPeepController {
 
     private fun handleFailOpenLocked(reason: String) {
         latestShouldHide = false
+        ScreenFillLightController.updateHeadsUpState(
+            awaitingVerification = false,
+            verifiedGuarding = false,
+        )
         headsUpSensitiveManagerRef?.let { mgr ->
             HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.FALSE)
         }
@@ -778,7 +1070,13 @@ object HeadsUpAntiPeepController {
 
     private fun tearDownCustomHeadsUpStateLocked(reason: String) {
         stopSessionLocked(reason)
+        ScreenFillLightController.updateHeadsUpState(
+            awaitingVerification = false,
+            verifiedGuarding = false,
+        )
         mainHandler.removeCallbacks(staleSweepRunnable)
+        mainHandler.removeCallbacks(deferredTeardownRunnable)
+        pendingBindingKeys.clear()
         if (activeHeadsUpEntries.isNotEmpty()) {
             for (tracked in activeHeadsUpEntries.values) {
                 val entry = tracked.entryRef.get() ?: continue
@@ -799,14 +1097,71 @@ object HeadsUpAntiPeepController {
     }
 
     private fun dispatchSyntheticResultToMiAonLocked(shouldHide: Boolean) {
-        val mgr = headsUpSensitiveManagerRef
-        val waiting = HookRegistry.getFieldValue(mgr, "entriesWaitForAONResult") as? Collection<*>
+        val mgr = headsUpSensitiveManagerRef ?: return
+        @Suppress("UNCHECKED_CAST")
+        val waiting = HookRegistry.getFieldValue(mgr, "entriesWaitForAONResult") as? MutableList<Any>
         if (waiting.isNullOrEmpty()) return
+
+        // HyperOS's MiAONManager$mHandler$1$handleMessage$2 loop has a bug when >=2 entries queue
+        // in `entriesWaitForAONResult`: it repeatedly loads `mAonStateListeners[0].$entry` instead
+        // of each distinct queued entry, permanently dropping the 2nd+ notification. Drain safely
+        // when multiple entries are waiting.
+        if (waiting.size > 1 && drainMultipleWaitingEntriesLocked(mgr, waiting, shouldHide)) {
+            return
+        }
 
         val aon = miAonManagerRef ?: return
         val mHandler = HookRegistry.getFieldValue(aon, "mHandler") as? Handler ?: return
         val payload = HeadsUpAntiPeepPolicy.buildSyntheticAonResult(shouldHide)
         Message.obtain(mHandler, HeadsUpAntiPeepPolicy.AON_MSG_FACE_RESULT, payload).sendToTarget()
+    }
+
+    private fun drainMultipleWaitingEntriesLocked(
+        mgr: Any,
+        waiting: MutableList<Any>,
+        shouldHide: Boolean,
+    ): Boolean {
+        return runCatching {
+            @Suppress("UNCHECKED_CAST")
+            val listeners = HookRegistry.getFieldValue(mgr, "mAonStateListeners") as? MutableList<Any>
+                ?: return false
+            if (listeners.isEmpty()) return false
+
+            val coordinator = listeners.firstNotNullOfOrNull { listener ->
+                HookRegistry.getFieldValue(listener, "this\$0")
+            } ?: return false
+            val onBindFinished = HookRegistry.findMethodByArity(
+                coordinator.javaClass,
+                "onHeadsUpViewBindFinished",
+                1,
+            ) ?: return false
+
+            val mgrHandler = HookRegistry.getFieldValue(mgr, "mHandler") as? Handler
+            val entriesSnapshot = waiting.distinct()
+            val listenersSnapshot = listeners.toList()
+            waiting.clear()
+            listeners.clear()
+
+            if (mgrHandler != null) {
+                for (listener in listenersSnapshot) {
+                    val runn = HookRegistry.getFieldValue(listener, "\$runn") as? Runnable
+                    if (runn != null) {
+                        mgrHandler.removeCallbacks(runn)
+                    }
+                }
+            }
+            HookRegistry.setFieldValue(mgr, "shouldHide", java.lang.Boolean.valueOf(shouldHide))
+            for (entry in entriesSnapshot) {
+                onBindFinished.invoke(coordinator, entry)
+            }
+            ModuleLog.d(
+                "[SystemUI] Safely drained ${entriesSnapshot.size} queued heads-up entries " +
+                    "(shouldHide=$shouldHide)"
+            )
+            true
+        }.onFailure { tr ->
+            ModuleLog.d("[SystemUI] Multi-entry waiting queue drain fallback: ${tr.message}")
+        }.getOrDefault(false)
     }
 
     private fun applyHideStateToEntryLocked(entry: Any, shouldHide: Boolean, animated: Boolean) {

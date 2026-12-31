@@ -20,6 +20,10 @@ class AntiPeepConfigTest {
             lockscreenRevealMode = LockscreenRevealMode.CONTINUOUS_GUARD,
             lockscreenRevealOtp = true,
             lockscreenAuthTimeoutMs = 8_000,
+            lowLightFillMode = LowLightFillMode.LOCKSCREEN_AND_HEADS_UP,
+            lowLightFillMaxBrightness = 67,
+            lowLightHaloEnabled = false,
+            lowLightHaloWidthDp = 36,
             recheckIntervalMs = 1500,
             backoffMaxMs = 900, // deliberately smaller than recheck -> must clamp to >= 1500
             hideGraceMs = 2400,
@@ -41,6 +45,10 @@ class AntiPeepConfigTest {
         assertEquals(LockscreenRevealMode.CONTINUOUS_GUARD, restored.lockscreenRevealMode)
         assertEquals(true, restored.lockscreenRevealOtp)
         assertEquals(8_000, restored.lockscreenAuthTimeoutMs)
+        assertEquals(LowLightFillMode.LOCKSCREEN_AND_HEADS_UP, restored.lowLightFillMode)
+        assertEquals(67, restored.lowLightFillMaxBrightness)
+        assertEquals(false, restored.lowLightHaloEnabled)
+        assertEquals(36, restored.lowLightHaloWidthDp)
         assertEquals(1500, restored.recheckIntervalMs)
         assertEquals(1500, restored.backoffMaxMs)
         assertEquals(2400, restored.hideGraceMs)
@@ -107,6 +115,48 @@ class AntiPeepConfigTest {
             AntiPeepConfig.writeTo(emptyPrefs.edit(), ConfigSnapshot(lockscreenAuthTimeoutMs = presetMs)).apply()
             assertEquals(presetMs, AntiPeepConfig.from(emptyPrefs).lockscreenAuthTimeoutMs)
         }
+    }
+
+    @Test
+    fun lowLightFillSettingsDefaultSafelyAndClampBrightnessAndHaloRanges() {
+        val prefs = InMemorySharedPreferences()
+        val defaults = AntiPeepConfig.from(prefs)
+        assertEquals(LowLightFillMode.LOCKSCREEN_ONLY, defaults.lowLightFillMode)
+        assertEquals(40, defaults.lowLightFillMaxBrightness)
+        assertEquals(AntiPeepConfig.DEFAULT_LOW_LIGHT_FILL_MAX_BRIGHTNESS, defaults.lowLightFillMaxBrightness)
+        assertEquals(65, AntiPeepConfig.LOW_LIGHT_FILL_HIGH_BRIGHTNESS_WARNING_THRESHOLD)
+        assertTrue(defaults.lowLightHaloEnabled)
+        assertEquals(24, defaults.lowLightHaloWidthDp)
+
+        AntiPeepConfig.writeTo(
+            prefs.edit(),
+            ConfigSnapshot(
+                lowLightFillMode = LowLightFillMode.OFF,
+                lowLightFillMaxBrightness = 5,
+                lowLightHaloEnabled = false,
+                lowLightHaloWidthDp = 2,
+            ),
+        ).apply()
+        val lowClamped = AntiPeepConfig.from(prefs)
+        assertEquals(LowLightFillMode.OFF, lowClamped.lowLightFillMode)
+        assertEquals(20, lowClamped.lowLightFillMaxBrightness)
+        assertFalse(lowClamped.lowLightHaloEnabled)
+        assertEquals(10, lowClamped.lowLightHaloWidthDp)
+
+        AntiPeepConfig.writeTo(
+            prefs.edit(),
+            ConfigSnapshot(
+                lowLightFillMode = LowLightFillMode.LOCKSCREEN_AND_HEADS_UP,
+                lowLightFillMaxBrightness = 120,
+                lowLightHaloEnabled = true,
+                lowLightHaloWidthDp = 99,
+            ),
+        ).apply()
+        val highClamped = AntiPeepConfig.from(prefs)
+        assertEquals(LowLightFillMode.LOCKSCREEN_AND_HEADS_UP, highClamped.lowLightFillMode)
+        assertEquals(100, highClamped.lowLightFillMaxBrightness)
+        assertTrue(highClamped.lowLightHaloEnabled)
+        assertEquals(50, highClamped.lowLightHaloWidthDp)
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

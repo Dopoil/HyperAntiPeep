@@ -22,6 +22,7 @@ import android.media.ImageReader
 import android.os.Binder
 import android.os.Handler
 import android.os.SystemClock
+import android.util.Range
 import android.util.Size
 import android.view.Display
 import android.view.Surface
@@ -33,7 +34,10 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 sealed class MultiFaceResult {
-    data class SingleOrNoFace(val faceCount: Int) : MultiFaceResult()
+    data class SingleOrNoFace(
+        val faceCount: Int,
+        val meanY: Float = -1f,
+    ) : MultiFaceResult()
     data class MultiFaceDetected(val faceCount: Int) : MultiFaceResult()
     data class Unavailable(
         val reason: String,
@@ -45,6 +49,7 @@ sealed class MultiFaceResult {
 interface MultiFaceProbe {
     fun isSupported(): Boolean
     fun probe(onResult: (MultiFaceResult) -> Unit): CancelHandle
+    fun probe(isLowLightHint: Boolean, onResult: (MultiFaceResult) -> Unit): CancelHandle = probe(onResult)
 }
 
 /**
@@ -334,6 +339,8 @@ class Camera2MultiFaceProbe(
         val activeHeight: Int,
         val maxFaceCount: Int,
         val previewSize: Size,
+        val lowLightAeCompensation: Int,
+        val lowLightFpsRange: Range<Int>?,
     )
 
     private data class SwFaceHit(
@@ -427,6 +434,23 @@ class Camera2MultiFaceProbe(
                         activeHeight = activeH,
                     )
                     val previewSize = Size(previewDim.width, previewDim.height)
+                    val aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                    val aeCompStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+                    val lowLightAeComp = if (aeCompRange != null && aeCompStep != null) {
+                        LowLightPolicy.computeCamera2LowLightAeCompensation(
+                            minStep = aeCompRange.lower,
+                            maxStep = aeCompRange.upper,
+                            stepNumerator = aeCompStep.numerator,
+                            stepDenominator = aeCompStep.denominator,
+                        )
+                    } else {
+                        0
+                    }
+                    val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                        ?.map { it.lower to it.upper }
+                        .orEmpty()
+                    val lowLightFpsPair = LowLightPolicy.selectLowLightFpsRange(fpsRanges)
+                    val lowLightFpsRange = lowLightFpsPair?.let { (lo, hi) -> Range(lo, hi) }
                     val spec = FrontCameraSpec(
                         cameraId = id,
                         faceDetectMode = chosenMode,
@@ -436,6 +460,8 @@ class Camera2MultiFaceProbe(
                         activeHeight = activeH,
                         maxFaceCount = maxFaces,
                         previewSize = previewSize,
+                        lowLightAeCompensation = lowLightAeComp,
+                        lowLightFpsRange = lowLightFpsRange,
                     )
 
                     if (chosenMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF && maxFaces >= 2) {
@@ -443,7 +469,8 @@ class Camera2MultiFaceProbe(
                             "Camera2 multi-face probe ready: frontCameraId=$id mode=$chosenMode " +
                                 "facePriority=$supportsFacePriority sensorOri=$sensorOrientation " +
                                 "active=${activeW}x${activeH} maxFaces=$maxFaces " +
-                                "size=${previewSize.width}x${previewSize.height}"
+                                "size=${previewSize.width}x${previewSize.height} " +
+                                "lowLightAe=+$lowLightAeComp lowLightFps=$lowLightFpsRange"
                         )
                         return@runCatching spec
                     }
@@ -501,6 +528,13 @@ class Camera2MultiFaceProbe(
     override fun isSupported(): Boolean = resolveSpec() != null
 
     override fun probe(onResult: (MultiFaceResult) -> Unit): CancelHandle {
+        return probe(isLowLightHint = false, onResult = onResult)
+    }
+
+    override fun probe(
+        isLowLightHint: Boolean,
+        onResult: (MultiFaceResult) -> Unit,
+    ): CancelHandle {
         val spec = resolveSpec()
         if (spec == null) {
             handler.post { onResult(MultiFaceResult.Unavailable("no_front_camera_face_detect")) }
@@ -529,7 +563,14 @@ class Camera2MultiFaceProbe(
         var lastCheckFrame = 0
         var totalYuNetMs = 0L
         var usedYuNet = false
+        var lastObservedMeanY = -1f
         var latestIspRects: List<MultiFaceGeometry.NormRect> = emptyList()
+        val effectiveTimeoutMs = if (isLowLightHint) LOW_LIGHT_PROBE_TIMEOUT_MS else PROBE_TIMEOUT_MS
+        val effectiveAeFallbackFrames = if (isLowLightHint) {
+            LOW_LIGHT_AE_WARMUP_FALLBACK_FRAMES
+        } else {
+            AE_WARMUP_FALLBACK_FRAMES
+        }
 
         var wantYuvSnapshot = false
         var hasFreshYuv = false
@@ -607,6 +648,7 @@ class Camera2MultiFaceProbe(
             latestYuv = null
             hasFreshYuv = false
             lastCheckFrame = framesSeen
+            lastObservedMeanY = yuv.meanY
             if (yuv.width <= 0 || yuv.height <= 0) return 0
 
             val detector = getOrLoadDetector() ?: return evaluateLegacySnapshot(yuv, forceShadowLift)
@@ -620,7 +662,11 @@ class Camera2MultiFaceProbe(
 
             val faces = runCatching {
                 val t0 = SystemClock.elapsedRealtime()
-                val liftThreshold = if (forceShadowLift || yuv.meanY < SHADOW_LIFT_MEAN_Y) 256f else 68f
+                val liftThreshold = if (forceShadowLift || isLowLightHint || yuv.meanY < SHADOW_LIFT_MEAN_Y) {
+                    256f
+                } else {
+                    68f
+                }
                 YuNetFaceDetector.yuv420ToUprightBgrNchw(
                     yPlane = yuv.y,
                     uPlane = yuv.u,
@@ -700,6 +746,7 @@ class Camera2MultiFaceProbe(
                 }
                 val summary = "MultiFace probe done (${elapsed}ms): engine=$engineTag " +
                     "size=${spec.previewSize.width}x${spec.previewSize.height} " +
+                    "lowLight=$isLowLightHint meanY=${lastObservedMeanY.roundToInt()} " +
                     "frames=$framesSeen ae=$lastAeState(conv=$aeConverged) " +
                     "ispMax=$ispMaxFaces swHigh=$swHighMaxFaces swSoft2=$swSoftMultiConfirmCount " +
                     "disjoint2=$disjointSoftConfirmCount checks=$checksDone -> $result"
@@ -723,13 +770,13 @@ class Camera2MultiFaceProbe(
             val bestFaces = maxOf(ispMaxFaces, swHighMaxFaces, multiFacesFromTimeout)
             val result = when {
                 bestFaces >= 2 -> MultiFaceResult.MultiFaceDetected(bestFaces)
-                framesSeen > 0 -> MultiFaceResult.SingleOrNoFace(bestFaces)
+                framesSeen > 0 -> MultiFaceResult.SingleOrNoFace(bestFaces, meanY = lastObservedMeanY)
                 else -> MultiFaceResult.Unavailable("probe_timeout")
             }
             finish(result)
         }
 
-        handler.postDelayed(timeoutRunnable, PROBE_TIMEOUT_MS)
+        handler.postDelayed(timeoutRunnable, effectiveTimeoutMs)
 
         val captureCallback = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
@@ -748,7 +795,7 @@ class Camera2MultiFaceProbe(
                     val stateReady = aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
                         aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
                         aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
-                    if ((stateReady && framesSeen >= MIN_AE_FRAMES) || framesSeen >= AE_WARMUP_FALLBACK_FRAMES) {
+                    if ((stateReady && framesSeen >= MIN_AE_FRAMES) || framesSeen >= effectiveAeFallbackFrames) {
                         aeConverged = true
                     }
                 }
@@ -824,7 +871,7 @@ class Camera2MultiFaceProbe(
                     captureElapsed >= MIN_ACTIVE_CAPTURE_MS
 
                 if (aeConverged && (confirmedSingleFace || confirmedNoFace)) {
-                    finish(MultiFaceResult.SingleOrNoFace(bestFaces))
+                    finish(MultiFaceResult.SingleOrNoFace(bestFaces, meanY = lastObservedMeanY))
                 }
             }
         }
@@ -887,6 +934,17 @@ class Camera2MultiFaceProbe(
                                     set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                                     set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
                                     set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, spec.faceDetectMode)
+                                    if (isLowLightHint) {
+                                        if (spec.lowLightAeCompensation > 0) {
+                                            set(
+                                                CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                                                spec.lowLightAeCompensation,
+                                            )
+                                        }
+                                        spec.lowLightFpsRange?.let { fps ->
+                                            set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+                                        }
+                                    }
                                 }
                                 session.setRepeatingRequest(req.build(), captureCallback, handler)
                             } catch (tr: Throwable) {
@@ -1139,8 +1197,10 @@ class Camera2MultiFaceProbe(
 
     companion object {
         private const val PROBE_TIMEOUT_MS = 1150L
+        private const val LOW_LIGHT_PROBE_TIMEOUT_MS = 1550L
         private const val MIN_AE_FRAMES = 2
         private const val AE_WARMUP_FALLBACK_FRAMES = 3
+        private const val LOW_LIGHT_AE_WARMUP_FALLBACK_FRAMES = 4
         private const val PASS2_FRAME_DELTA = 1
         private const val RESCUE_FRAME_DELTA = 2
         private const val MIN_YUNET_CHECKS_TO_CONFIRM = 2

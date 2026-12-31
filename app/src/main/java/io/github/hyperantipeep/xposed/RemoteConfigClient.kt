@@ -113,7 +113,9 @@ object RemoteConfigClient {
             "listSize=${snap.filteredPackages.size} master=${snap.masterEnabled} " +
             "headsUp=${snap.headsUpEnabled} headsCall=${snap.headsCallEnabled} " +
             "lockscreen=${snap.lockscreenRevealEnabled} lockscreenOtp=${snap.lockscreenRevealOtp} " +
-            "lockscreenTimeout=${snap.lockscreenAuthTimeoutMs}ms"
+            "lockscreenTimeout=${snap.lockscreenAuthTimeoutMs}ms " +
+            "lowLightFill=${snap.lowLightFillMode.wireValue}(${snap.lowLightFillMaxBrightness}%," +
+            "halo=${snap.lowLightHaloEnabled}:${snap.lowLightHaloWidthDp}dp)"
     }
 
     internal fun bindProviderForTest(provider: () -> SharedPreferences?): Boolean {

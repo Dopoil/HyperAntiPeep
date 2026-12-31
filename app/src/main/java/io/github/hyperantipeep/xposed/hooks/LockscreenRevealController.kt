@@ -52,6 +52,10 @@ object LockscreenRevealController {
     var isAwaitingTimedOutRetry: Boolean = false
         private set
 
+    @Volatile
+    var isAwaitingLockscreenScan: Boolean = false
+        private set
+
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val stateMachine = LockscreenRevealStateMachine()
     private val inflationDepth = ThreadLocal.withInitial { 0 }
@@ -90,6 +94,15 @@ object LockscreenRevealController {
     @Volatile
     private var updatePublicModeMethod: Method? = null
 
+    @Volatile
+    private var powerUserActivity3Method: Method? = null
+
+    @Volatile
+    private var powerUserActivity2Method: Method? = null
+
+    @Volatile
+    private var powerUserActivityResolved: Boolean = false
+
     // Main-thread guarded runtime state
     private val eligibleEntries = LinkedHashMap<String, WeakReference<Any>>()
     private val timedOutEntryPostTimes = LinkedHashMap<String, Long>()
@@ -99,15 +112,37 @@ object LockscreenRevealController {
     private var keyguardShowing: Boolean = false
     private var keyguardOccluded: Boolean = false
     private var interactiveOverride: Boolean? = null
+    private var stage2TimeoutGraceGranted: Boolean = false
+    private var userActivityExtendedThisWake: Boolean = false
 
-    private val timeoutRunnable = Runnable {
-        val timeoutMs = RemoteConfigClient.current.lockscreenAuthTimeoutMs
-        val transition = stateMachine.onAuthTimeout()
-        applyTransitionLocked(transition, reason = "lockscreen_timeout(${timeoutMs}ms)")
+    private val timeoutRunnable = object : Runnable {
+        override fun run() {
+            if (LockscreenRevealStateMachine.shouldGrantStage2TimeoutGrace(
+                    currentState = stateMachine.state,
+                    stage2FreezeActive = ScreenFillLightController.isLockscreenStage2FreezeActive,
+                    graceAlreadyGranted = stage2TimeoutGraceGranted,
+                )
+            ) {
+                stage2TimeoutGraceGranted = true
+                mainHandler.postDelayed(
+                    this,
+                    LockscreenRevealStateMachine.STAGE2_IN_FLIGHT_TIMEOUT_GRACE_MS,
+                )
+                ModuleLog.d(
+                    "[SystemUI] Deferred lockscreen auth timeout by " +
+                        "${LockscreenRevealStateMachine.STAGE2_IN_FLIGHT_TIMEOUT_GRACE_MS}ms " +
+                        "(Stage 1 matched, awaiting Stage 2 YuNet)"
+                )
+                return
+            }
+            val timeoutMs = RemoteConfigClient.current.lockscreenAuthTimeoutMs
+            val transition = stateMachine.onAuthTimeout()
+            applyTransitionLocked(transition, reason = "lockscreen_timeout(${timeoutMs}ms)")
+        }
     }
 
     private val touchRetryRunnable = Runnable {
-        retryFromTimedOutLocked("lockscreen_touch")
+        retryFromTimedOutLocked("lockscreen_touch", requestManualFillBoost = true)
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
@@ -116,7 +151,9 @@ object LockscreenRevealController {
                 Intent.ACTION_SCREEN_OFF -> {
                     mainHandler.post {
                         mainHandler.removeCallbacks(touchRetryRunnable)
+                        ScreenFillLightController.onScreenOff()
                         interactiveOverride = false
+                        userActivityExtendedThisWake = false
                         val transition = stateMachine.onScreenOff()
                         applyTransitionLocked(transition, reason = "screen_off")
                     }
@@ -172,6 +209,7 @@ object LockscreenRevealController {
             }.getOrNull()
         }
         SystemUiEngineHost.ensureStarted(contextRef)
+        ScreenFillLightController.ensureInitialized(contextRef)
         registerScreenReceiverIfNeeded()
     }
 
@@ -235,10 +273,14 @@ object LockscreenRevealController {
      * immediately restarts verification.
      */
     fun onLockscreenTouchEvent(event: MotionEvent?) {
-        if (!isAwaitingTimedOutRetry) return
         if (event == null || event.actionMasked != MotionEvent.ACTION_DOWN) return
-        mainHandler.removeCallbacks(touchRetryRunnable)
-        mainHandler.postDelayed(touchRetryRunnable, TOUCH_RETRY_DEBOUNCE_MS)
+        if (isAwaitingTimedOutRetry) {
+            mainHandler.removeCallbacks(touchRetryRunnable)
+            mainHandler.postDelayed(touchRetryRunnable, TOUCH_RETRY_DEBOUNCE_MS)
+        } else if (isAwaitingLockscreenScan) {
+            // In dark rooms, tapping the lockscreen while scanning requests a gentle fill boost
+            ScreenFillLightController.requestManualBoost(FillLightScene.LOCKSCREEN)
+        }
     }
 
     fun enterInflation() {
@@ -375,11 +417,14 @@ object LockscreenRevealController {
         }
     }
 
-    private fun retryFromTimedOutLocked(reason: String) {
+    private fun retryFromTimedOutLocked(reason: String, requestManualFillBoost: Boolean = false) {
         if (stateMachine.state != LockscreenRevealStateMachine.State.TIMED_OUT) return
         val env = buildCurrentEnvironmentLocked()
         val transition = stateMachine.onTimedOutRetry(env, SystemClock.elapsedRealtime())
         applyTransitionLocked(transition, reason)
+        if (requestManualFillBoost && transition.newState == LockscreenRevealStateMachine.State.CHECKING) {
+            ScreenFillLightController.requestManualBoost(FillLightScene.LOCKSCREEN)
+        }
     }
 
     private fun snapshotEligiblePostTimesLocked(): Map<String, Long> {
@@ -395,7 +440,30 @@ object LockscreenRevealController {
         transition: LockscreenRevealStateMachine.Transition,
         reason: String,
     ) {
+        val lockscreenFillActiveBeforeTransition = ScreenFillLightController.isLockscreenFillActive
+        if (transition.newState == LockscreenRevealStateMachine.State.IDLE) {
+            userActivityExtendedThisWake = false
+        }
+        if (LockscreenRevealStateMachine.shouldExtendLockscreenTimeoutOnReveal(
+                previousState = transition.previousState,
+                newState = transition.newState,
+                fillLightActive = lockscreenFillActiveBeforeTransition,
+                alreadyExtendedThisWake = userActivityExtendedThisWake,
+            )
+        ) {
+            userActivityExtendedThisWake = true
+            extendLockscreenUserActivityOnceLocked()
+        }
+
         isAwaitingTimedOutRetry = (transition.newState == LockscreenRevealStateMachine.State.TIMED_OUT)
+        isAwaitingLockscreenScan = (transition.newState == LockscreenRevealStateMachine.State.CHECKING)
+        val lockscreenVerifiedGuarding =
+            transition.newState == LockscreenRevealStateMachine.State.REVEALED_GUARDING
+        ScreenFillLightController.updateLockscreenState(
+            awaitingVerification = isAwaitingLockscreenScan,
+            verifiedGuarding = lockscreenVerifiedGuarding,
+            instantDismiss = transition.instantHide,
+        )
         if (transition.newState == LockscreenRevealStateMachine.State.TIMED_OUT) {
             if (transition.previousState != LockscreenRevealStateMachine.State.TIMED_OUT) {
                 timedOutEntryPostTimes.clear()
@@ -408,6 +476,7 @@ object LockscreenRevealController {
 
         if (transition.cancelTimeoutWatchdog) {
             mainHandler.removeCallbacks(timeoutRunnable)
+            stage2TimeoutGraceGranted = false
         }
         if (transition.stopSession) {
             stopSessionLocked(reason)
@@ -416,6 +485,7 @@ object LockscreenRevealController {
             startSessionLocked(activeUserId)
         }
         if (transition.armTimeoutWatchdog) {
+            stage2TimeoutGraceGranted = false
             val timeoutMs = RemoteConfigClient.current.lockscreenAuthTimeoutMs
                 .coerceIn(
                     AntiPeepConfig.LOCKSCREEN_AUTH_TIMEOUT_RANGE.first,
@@ -573,6 +643,49 @@ object LockscreenRevealController {
     private fun resolveKeyguardOccluded(): Boolean {
         val ctrl = keyguardStateControllerRef ?: return keyguardOccluded
         return (HookRegistry.getFieldValue(ctrl, "mOccluded") as? Boolean) ?: keyguardOccluded
+    }
+
+    private fun extendLockscreenUserActivityOnceLocked() {
+        val pm = powerManagerRef ?: return
+        if (!powerUserActivityResolved) {
+            powerUserActivityResolved = true
+            powerUserActivity3Method = HookRegistry.findMethod(
+                pm.javaClass,
+                "userActivity",
+                Long::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            )
+            if (powerUserActivity3Method == null) {
+                powerUserActivity2Method = HookRegistry.findMethod(
+                    pm.javaClass,
+                    "userActivity",
+                    Long::class.javaPrimitiveType!!,
+                    Boolean::class.javaPrimitiveType!!,
+                )
+            }
+        }
+        val nowUptime = SystemClock.uptimeMillis()
+        val invoked = runCatching {
+            val m3 = powerUserActivity3Method
+            if (m3 != null) {
+                // USER_ACTIVITY_EVENT_OTHER = 0, flags = 0 (mirrors native Gaze keep-awake, zero WakeLock)
+                m3.invoke(pm, nowUptime, 0, 0)
+                true
+            } else {
+                val m2 = powerUserActivity2Method ?: return@runCatching false
+                m2.invoke(pm, nowUptime, false)
+                true
+            }
+        }.onFailure { tr ->
+            ModuleLog.d("[SystemUI] PowerManager.userActivity renewal skipped: ${tr.message}")
+        }.getOrDefault(false)
+        if (invoked) {
+            ModuleLog.d(
+                "[SystemUI] Extended lockscreen sleep clock once via PowerManager.userActivity " +
+                    "(dark-room reading sync)"
+            )
+        }
     }
 
     private fun resolveInteractive(): Boolean {

@@ -72,7 +72,13 @@ object AntiPeepProtocol {
     const val MIUI_FACE_ERROR_TIMEOUT = 2003
     const val MIUI_FACE_ERROR_BINDER_CALL = 2100
     const val MIUI_FACE_ACQUIRED_MULTI_FACE = 27
+    const val MIUI_FACE_ACQUIRED_DARKLIGHT = 30
     const val MIUI_FACE_ACQUIRED_OPEN_CAMERA_FAIL = 1000
+
+    // Standard android.hardware.biometrics.BiometricFaceConstants acquired codes
+    const val FACE_ACQUIRED_INSUFFICIENT = 1
+    const val FACE_ACQUIRED_TOO_BRIGHT = 2
+    const val FACE_ACQUIRED_TOO_DARK = 3
 
     // Standard android.hardware.biometrics.BiometricFaceConstants
     const val FACE_ERROR_HW_UNAVAILABLE = 1
@@ -131,8 +137,29 @@ object AntiPeepProtocol {
     /** Tighter watchdog timeout used during presence rechecks after the owner is already verified. */
     const val RECHECK_ATTEMPT_TIMEOUT_MS = 500L
 
+    /** Extended watchdogs used when ambient lux or HAL feedback confirms extreme low light. */
+    const val LOW_LIGHT_INITIAL_TIMEOUT_MS = 4_000L
+    const val LOW_LIGHT_HIGH_CAP_INITIAL_TIMEOUT_MS = 4_800L
+    const val LOW_LIGHT_RECHECK_TIMEOUT_MS = 1_000L
+
     /** Accelerated follow-up poll delay when a multi-face probe observes zero faces mid-session. */
     const val RECHECK_NO_FACE_FAST_POLL_MS = 100L
+
+    fun isLowLightAcquiredHint(code: Int, helpString: CharSequence? = null): Boolean {
+        if (code == FACE_ACQUIRED_TOO_DARK || code == MIUI_FACE_ACQUIRED_DARKLIGHT) {
+            return true
+        }
+        val text = helpString?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return false
+        return text.contains("太暗") ||
+            text.contains("过暗") ||
+            text.contains("暗光") ||
+            text.contains("光线不足") ||
+            text.contains("光线较暗") ||
+            text.contains("too dark", ignoreCase = true) ||
+            text.contains("low light", ignoreCase = true) ||
+            text.contains("dark light", ignoreCase = true)
+    }
 
     fun isCallerAllowed(config: ConfigSnapshot, opPackageName: String?): Boolean {
         if (!config.masterEnabled) return false

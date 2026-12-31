@@ -67,6 +67,8 @@ class AntiPeepEngine(
     private val configProvider: () -> ConfigSnapshot,
     private val logger: EngineLogger = ModuleEngineLogger,
     private val multiFaceProbe: MultiFaceProbe? = null,
+    private val ambientLightProvider: AmbientLightProvider? = null,
+    private val lowLightObserver: ((LowLightSignal) -> Unit)? = null,
 ) {
     private enum class ReportedState {
         UNKNOWN,
@@ -84,12 +86,16 @@ class AntiPeepEngine(
         var lastSuccessAtMs: Long = 0L,
         var reportedState: ReportedState = ReportedState.UNKNOWN,
         var hiddenByMultiFace: Boolean = false,
+        var observedYuNetFace: Boolean = false,
         var unlinkDeath: (() -> Unit)? = null,
     )
 
     private class ActiveAttempt(
         val id: Long,
         val userId: Int,
+        val startedAtMs: Long,
+        val isPresenceRecheck: Boolean,
+        var extendedWatchdogForLowLight: Boolean = false,
         var cancelHandle: CancelHandle? = null,
         var isSelfCanceled: Boolean = false,
         var observedMultiFaceHint: Boolean = false,
@@ -107,6 +113,10 @@ class AntiPeepEngine(
     private var lastGlobalSuccessUserId: Int = -1
     private var lastGlobalSuccessAtMs: Long = 0L
     private var lastAttemptUserId: Int = -1
+    private var ambientSensorActive: Boolean = false
+    private var lastLowLightHintAtMs: Long = 0L
+    private var lastObservedCameraMeanY: Float = -1f
+    private var lastObservedCameraMeanYAtMs: Long = 0L
 
     // Time-sliced multi-face probe state
     private var multiFaceGapTask: ScheduledTask? = null
@@ -116,6 +126,12 @@ class AntiPeepEngine(
     private var activeMultiFaceBusyRetries: Int = 0
     private var multiFaceCooldownUntilMs: Long = 0L
     private var lastMultiFaceDetectedAtMs: Long = 0L
+
+    init {
+        ambientLightProvider?.setOnLuxChangedListener { lux ->
+            scheduler.post { onAmbientLuxUpdated(lux) }
+        }
+    }
 
     fun hasEnrolledFaces(userId: Int): Boolean {
         return backend.hasEnrolledFaces(userId)
@@ -216,6 +232,7 @@ class AntiPeepEngine(
             unlinkDeath = unlink,
         )
         sessions[token] = session
+        setAmbientSensorActive(true)
 
         val now = scheduler.nowMs()
         if (!cfg.multiFaceEnabled &&
@@ -321,22 +338,38 @@ class AntiPeepEngine(
         }
         lastAttemptUserId = targetUserId
         val attemptId = ++nextAttemptId
-        val attempt = ActiveAttempt(id = attemptId, userId = targetUserId)
-        activeAttempt = attempt
-
+        val now = scheduler.nowMs()
         val userSessions = sessions.values.filter { it.effectiveUserId == targetUserId }
         val isPresenceRecheck = userSessions.isNotEmpty() &&
             userSessions.all { it.reportedState == ReportedState.VERIFIED }
-        val watchdogMs = if (isPresenceRecheck) {
-            minOf(cfg.initialTimeoutMs.toLong(), AntiPeepProtocol.RECHECK_ATTEMPT_TIMEOUT_MS)
-        } else {
-            cfg.initialTimeoutMs.toLong()
+        val isLowLight = isCurrentLowLight(now)
+        val attempt = ActiveAttempt(
+            id = attemptId,
+            userId = targetUserId,
+            startedAtMs = now,
+            isPresenceRecheck = isPresenceRecheck,
+            extendedWatchdogForLowLight = isLowLight,
+        )
+        activeAttempt = attempt
+
+        val watchdogMs = LowLightPolicy.resolveWatchdogTimeoutMs(
+            config = cfg,
+            isPresenceRecheck = isPresenceRecheck,
+            isLowLight = isLowLight,
+        )
+        if (isLowLight) {
+            logger.d(
+                "Low-light face attempt: recheck=$isPresenceRecheck watchdog=${watchdogMs}ms " +
+                    "lux=${ambientLightProvider?.currentLux()} meanY=${recentCameraMeanY(now)}"
+            )
         }
 
         cancelTimeoutTimer()
         timeoutTask = scheduler.postDelayed(watchdogMs) {
             onAttemptTimedOut(attemptId)
         }
+
+        publishLowLightSignal(active = true, now = now)
 
         val listener = object : FaceAuthListener {
             override fun onSucceeded() {
@@ -354,9 +387,58 @@ class AntiPeepEngine(
             override fun onMultiFaceHint() {
                 scheduler.post { onAttemptMultiFaceHint(attemptId) }
             }
+
+            override fun onLowLightHint(code: Int) {
+                scheduler.post { onAttemptLowLightHint(attemptId, code) }
+            }
         }
 
         attempt.cancelHandle = backend.authenticate(targetUserId, listener)
+    }
+
+    private fun onAttemptLowLightHint(attemptId: Long, code: Int) {
+        val attempt = activeAttempt ?: return
+        if (attempt.id != attemptId) return
+        val now = scheduler.nowMs()
+        lastLowLightHintAtMs = now
+        extendActiveAttemptWatchdogForLowLight(attempt, now, source = "Face HAL (code=$code)")
+        publishLowLightSignal(active = true, now = now)
+    }
+
+    private fun onAmbientLuxUpdated(lux: Float) {
+        if (sessions.isEmpty()) return
+        val now = scheduler.nowMs()
+        val attempt = activeAttempt
+        if (attempt != null && lux >= 0f && lux < LowLightPolicy.LOW_LIGHT_LUX_THRESHOLD) {
+            extendActiveAttemptWatchdogForLowLight(attempt, now, source = "ambient sensor (lux=$lux)")
+        }
+        publishLowLightSignal(active = true, now = now)
+    }
+
+    private fun extendActiveAttemptWatchdogForLowLight(
+        attempt: ActiveAttempt,
+        now: Long,
+        source: String,
+    ) {
+        if (attempt.extendedWatchdogForLowLight) return
+        attempt.extendedWatchdogForLowLight = true
+        val cfg = configProvider()
+        val extendedMs = LowLightPolicy.resolveWatchdogTimeoutMs(
+            config = cfg,
+            isPresenceRecheck = attempt.isPresenceRecheck,
+            isLowLight = true,
+        )
+        val elapsed = (now - attempt.startedAtMs).coerceAtLeast(0L)
+        val remaining = (extendedMs - elapsed).coerceAtLeast(200L)
+        cancelTimeoutTimer()
+        val attemptId = attempt.id
+        timeoutTask = scheduler.postDelayed(remaining) {
+            onAttemptTimedOut(attemptId)
+        }
+        logger.d(
+            "Low light detected by $source; extended watchdog to ${extendedMs}ms " +
+                "(remaining=${remaining}ms)"
+        )
     }
 
     private fun onAttemptMultiFaceHint(attemptId: Long) {
@@ -418,6 +500,9 @@ class AntiPeepEngine(
         activeMultiFaceProbeId = probeId
         activeMultiFaceUserId = attempt.userId
         activeMultiFaceBusyRetries = 0
+        // Immediately notify fill-light controller that Stage 1 (owner 2D face) succeeded so
+        // brightness freezes at the exact matched level during Stage 2 YuNet multi-face check.
+        publishLowLightSignal(active = true, now = now)
         val releaseGapMs = if (backend.isTeeSecureCamera) {
             AntiPeepProtocol.MULTI_FACE_TEE_RELEASE_GAP_MS
         } else {
@@ -457,7 +542,8 @@ class AntiPeepEngine(
                 return@postDelayed
             }
 
-            activeMultiFaceHandle = probe.probe { result ->
+            val lowLightNow = isCurrentLowLight(scheduler.nowMs())
+            activeMultiFaceHandle = probe.probe(isLowLightHint = lowLightNow) { result ->
                 scheduler.post { onMultiFaceProbeResult(probeId, userId, result) }
             }
         }
@@ -485,6 +571,7 @@ class AntiPeepEngine(
             }
         }
         deadTokens.forEach { removeSession(it) }
+        publishLowLightSignal(active = sessions.isNotEmpty(), now = now)
     }
 
     private fun deliverMultiFaceHidden(userId: Int, faceCount: Int) {
@@ -500,12 +587,14 @@ class AntiPeepEngine(
             if (session.reportedState != ReportedState.HIDDEN) {
                 if (deliverVerdict(session, faceCount = faceCount, verdict = AntiPeepProtocol.VERDICT_MULTI_FACE)) {
                     session.reportedState = ReportedState.HIDDEN
+                    session.observedYuNetFace = false
                 } else {
                     deadTokens += session.token
                 }
             }
         }
         deadTokens.forEach { removeSession(it) }
+        publishLowLightSignal(active = sessions.isNotEmpty(), now = scheduler.nowMs())
     }
 
     private fun onMultiFaceProbeResult(probeId: Long, userId: Int, result: MultiFaceResult) {
@@ -566,13 +655,38 @@ class AntiPeepEngine(
                 scheduleNextPoll(configProvider().recheckIntervalMs.toLong())
             }
             is MultiFaceResult.SingleOrNoFace -> {
+                val now = scheduler.nowMs()
+                if (result.meanY >= 0f) {
+                    lastObservedCameraMeanY = result.meanY
+                    lastObservedCameraMeanYAtMs = now
+                }
                 val userSessions = sessions.values.filter { it.effectiveUserId == userId }
+                if (result.faceCount >= 1) {
+                    for (session in userSessions) {
+                        session.observedYuNetFace = true
+                    }
+                }
                 val allAlreadyVerified = userSessions.isNotEmpty() &&
                     userSessions.all { it.reportedState == ReportedState.VERIFIED }
                 if (result.faceCount == 0 && allAlreadyVerified) {
-                    // All YuNet + ISP passes confirmed nobody is in front of the camera during a
-                    // presence recheck; treat as absence immediately instead of refreshing lastSuccessAtMs.
-                    processNonFatalFailure(userId, reason = "multi_face_no_face")
+                    val anyObservedYuNetFace = userSessions.any { it.observedYuNetFace }
+                    val suppressDarkRehide = LowLightPolicy.shouldSuppressDarkNoFaceRehide(
+                        frameMeanY = result.meanY,
+                        ambientLux = ambientLightProvider?.currentLux(),
+                        recentLowLightHint = hasRecentLowLightHint(now),
+                        sessionObservedYuNetFace = anyObservedYuNetFace,
+                    )
+                    if (suppressDarkRehide) {
+                        logger.d(
+                            "Suppressing dark-frame YuNet no-face re-hide " +
+                                "(meanY=${result.meanY}, lux=${ambientLightProvider?.currentLux()})"
+                        )
+                        completeOwnerVerified(userId = userId, faceCount = 1)
+                    } else {
+                        // All YuNet + ISP passes confirmed nobody is in front of the camera during a
+                        // presence recheck; treat as absence immediately instead of refreshing lastSuccessAtMs.
+                        processNonFatalFailure(userId, reason = "multi_face_no_face")
+                    }
                 } else {
                     val nextPollOverride = if (result.faceCount == 0) {
                         minOf(
@@ -640,6 +754,7 @@ class AntiPeepEngine(
             stopIfIdle()
             return
         }
+        publishLowLightSignal(active = true, now = now)
         if (!backend.isInteractive()) {
             abortAllSessionsWithError(AntiPeepProtocol.ERROR_CANCELED)
             return
@@ -791,6 +906,7 @@ class AntiPeepEngine(
                 if (deliverVerdict(session, faceCount = 0, verdict = AntiPeepProtocol.VERDICT_NOT_OWNER)) {
                     session.reportedState = ReportedState.HIDDEN
                     session.hiddenByMultiFace = false
+                    session.observedYuNetFace = false
                 } else {
                     deadTokens += session.token
                 }
@@ -802,6 +918,7 @@ class AntiPeepEngine(
             stopIfIdle()
             return
         }
+        publishLowLightSignal(active = true, now = now)
         if (!backend.isInteractive()) {
             abortAllSessionsWithError(AntiPeepProtocol.ERROR_CANCELED)
             return
@@ -908,12 +1025,59 @@ class AntiPeepEngine(
         timeoutTask = null
     }
 
+    private fun setAmbientSensorActive(active: Boolean) {
+        if (ambientSensorActive == active) return
+        ambientSensorActive = active
+        ambientLightProvider?.onSessionActiveChanged(active)
+    }
+
+    private fun hasRecentLowLightHint(now: Long): Boolean {
+        return lastLowLightHintAtMs > 0L && (now - lastLowLightHintAtMs) <= LowLightPolicy.LOW_LIGHT_HINT_MEMORY_MS
+    }
+
+    private fun recentCameraMeanY(now: Long): Float? {
+        if (lastObservedCameraMeanY < 0f || lastObservedCameraMeanYAtMs <= 0L) return null
+        return if ((now - lastObservedCameraMeanYAtMs) <= LowLightPolicy.CAMERA_MEAN_Y_MEMORY_MS) {
+            lastObservedCameraMeanY
+        } else {
+            null
+        }
+    }
+
+    private fun isCurrentLowLight(now: Long): Boolean {
+        return LowLightPolicy.isLowLightCondition(
+            ambientLux = ambientLightProvider?.currentLux(),
+            recentLowLightHint = hasRecentLowLightHint(now),
+            recentMeanY = recentCameraMeanY(now),
+        )
+    }
+
+    private fun publishLowLightSignal(active: Boolean, now: Long) {
+        val observer = lowLightObserver ?: return
+        val anyUnverified = active && sessions.values.any { it.reportedState != ReportedState.VERIFIED }
+        val awaitingMultiFace = anyUnverified && activeMultiFaceProbeId >= 0L
+        val verifiedGuarding = active && sessions.isNotEmpty() && !anyUnverified
+        observer.invoke(
+            LowLightSignal(
+                active = active,
+                needsOwnerVerification = anyUnverified,
+                ambientLux = ambientLightProvider?.currentLux(),
+                halLowLightHint = hasRecentLowLightHint(now),
+                cameraMeanY = recentCameraMeanY(now),
+                ownerMatchedAwaitingMultiFace = awaitingMultiFace,
+                verifiedGuardingActive = verifiedGuarding,
+            )
+        )
+    }
+
     private fun stopIfIdle() {
         if (sessions.isNotEmpty()) return
         cancelActiveAttempt()
         cancelMultiFaceStage()
         cancelPollTimer()
         cancelTimeoutTimer()
+        setAmbientSensorActive(false)
+        publishLowLightSignal(active = false, now = scheduler.nowMs())
         consecutiveFailures = 0
         consecutivePreemptions = 0
         consecutiveHwUnavailable = 0

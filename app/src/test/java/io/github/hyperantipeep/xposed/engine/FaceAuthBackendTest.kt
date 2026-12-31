@@ -120,6 +120,7 @@ class FaceAuthBackendTest {
     @Test
     fun authenticationCallbackRoutesMultiFaceCode27FromBothHelpAndAcquired() {
         var multiFaceHints = 0
+        val lowLightCodes = mutableListOf<Int>()
         var succeeded = 0
         var failed = 0
         var lastError = 0
@@ -139,14 +140,24 @@ class FaceAuthBackendTest {
             override fun onMultiFaceHint() {
                 multiFaceHints++
             }
+
+            override fun onLowLightHint(code: Int) {
+                lowLightCodes.add(code)
+            }
         }
 
         val callback = MiuiFaceAuthBackend.createAuthenticationCallback(listener)
 
-        // Non-multi-face help/acquired codes are ignored
+        // Low-light help/acquired hints route to onLowLightHint without triggering multi-face
         callback.onAuthenticationHelp(5, "光线太暗")
+        callback.onAuthenticationAcquired(AntiPeepProtocol.FACE_ACQUIRED_TOO_DARK)
+        callback.onAuthenticationHelp(AntiPeepProtocol.MIUI_FACE_ACQUIRED_DARKLIGHT, null)
         callback.onAuthenticationAcquired(1)
         assertEquals(0, multiFaceHints)
+        assertEquals(
+            listOf(5, AntiPeepProtocol.FACE_ACQUIRED_TOO_DARK, AntiPeepProtocol.MIUI_FACE_ACQUIRED_DARKLIGHT),
+            lowLightCodes,
+        )
 
         // HyperOS MiuiFaceManager.sendAcquiredResult delivers MG_UNLOCK_FACE_MULTI (27) via onAuthenticationHelp
         callback.onAuthenticationHelp(AntiPeepProtocol.MIUI_FACE_ACQUIRED_MULTI_FACE, "多张人脸")

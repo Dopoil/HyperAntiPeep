@@ -20,6 +20,7 @@ import io.github.hyperantipeep.xposed.engine.Camera2MultiFaceProbe
 import io.github.hyperantipeep.xposed.engine.DirectClientCallback
 import io.github.hyperantipeep.xposed.engine.HandlerEngineScheduler
 import io.github.hyperantipeep.xposed.engine.MiuiFaceAuthBackend
+import io.github.hyperantipeep.xposed.engine.SensorAmbientLightProvider
 
 /**
  * Pure single-flight, exponential-backoff, and circuit-breaker gate for asynchronous
@@ -186,12 +187,18 @@ object SystemUiEngineHost {
             engineHandler = handler
             val backend = MiuiFaceAuthBackend(ctx, handler)
             val multiFaceProbe = Camera2MultiFaceProbe(ctx, handler)
+            val ambientLightProvider = SensorAmbientLightProvider(ctx, handler)
             val scheduler = HandlerEngineScheduler(handler)
+            ScreenFillLightController.ensureInitialized(ctx)
             val created = AntiPeepEngine(
                 backend = backend,
                 scheduler = scheduler,
                 configProvider = { RemoteConfigClient.currentFresh() },
                 multiFaceProbe = multiFaceProbe,
+                ambientLightProvider = ambientLightProvider,
+                lowLightObserver = { signal ->
+                    ScreenFillLightController.onEngineLowLightSignal(signal)
+                },
             )
             RemoteConfigClient.addListener { updated ->
                 created.onConfigChanged(updated)

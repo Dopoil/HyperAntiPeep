@@ -36,6 +36,18 @@ enum class LockscreenRevealMode(val wireValue: String) {
     }
 }
 
+enum class LowLightFillMode(val wireValue: String) {
+    OFF("off"),
+    LOCKSCREEN_ONLY("lockscreen_only"),
+    LOCKSCREEN_AND_HEADS_UP("all");
+
+    companion object {
+        fun fromWire(value: String?): LowLightFillMode {
+            return entries.firstOrNull { it.wireValue == value } ?: LOCKSCREEN_ONLY
+        }
+    }
+}
+
 enum class TuningPreset(
     val recheckIntervalMs: Int,
     val backoffMaxMs: Int,
@@ -70,6 +82,10 @@ data class ConfigSnapshot(
     val lockscreenRevealMode: LockscreenRevealMode = LockscreenRevealMode.ONCE_UNTIL_SCREEN_OFF,
     val lockscreenRevealOtp: Boolean = AntiPeepConfig.DEFAULT_LOCKSCREEN_REVEAL_OTP,
     val lockscreenAuthTimeoutMs: Int = AntiPeepConfig.DEFAULT_LOCKSCREEN_AUTH_TIMEOUT_MS,
+    val lowLightFillMode: LowLightFillMode = LowLightFillMode.LOCKSCREEN_ONLY,
+    val lowLightFillMaxBrightness: Int = AntiPeepConfig.DEFAULT_LOW_LIGHT_FILL_MAX_BRIGHTNESS,
+    val lowLightHaloEnabled: Boolean = AntiPeepConfig.DEFAULT_LOW_LIGHT_HALO_ENABLED,
+    val lowLightHaloWidthDp: Int = AntiPeepConfig.DEFAULT_LOW_LIGHT_HALO_WIDTH_DP,
     val recheckIntervalMs: Int = AntiPeepConfig.DEFAULT_RECHECK_INTERVAL_MS,
     val backoffMaxMs: Int = AntiPeepConfig.DEFAULT_BACKOFF_MAX_MS,
     val hideGraceMs: Int = AntiPeepConfig.DEFAULT_HIDE_GRACE_MS,
@@ -128,6 +144,10 @@ object AntiPeepConfig {
     const val KEY_LOCKSCREEN_REVEAL_MODE = "lockscreen_reveal_mode"
     const val KEY_LOCKSCREEN_REVEAL_OTP = "lockscreen_reveal_otp"
     const val KEY_LOCKSCREEN_AUTH_TIMEOUT_MS = "lockscreen_auth_timeout_ms"
+    const val KEY_LOW_LIGHT_FILL_MODE = "low_light_fill_mode"
+    const val KEY_LOW_LIGHT_FILL_MAX_BRIGHTNESS = "low_light_fill_max_brightness"
+    const val KEY_LOW_LIGHT_HALO_ENABLED = "low_light_halo_enabled"
+    const val KEY_LOW_LIGHT_HALO_WIDTH_DP = "low_light_halo_width_dp"
     const val KEY_RECHECK_INTERVAL_MS = "recheck_interval_ms"
     const val KEY_BACKOFF_MAX_MS = "backoff_max_ms"
     const val KEY_HIDE_GRACE_MS = "hide_grace_ms"
@@ -150,6 +170,10 @@ object AntiPeepConfig {
     const val DEFAULT_LOCKSCREEN_REVEAL_ENABLED = false
     const val DEFAULT_LOCKSCREEN_REVEAL_OTP = false
     const val DEFAULT_LOCKSCREEN_AUTH_TIMEOUT_MS = 5_000
+    const val DEFAULT_LOW_LIGHT_FILL_MAX_BRIGHTNESS = 40
+    const val DEFAULT_LOW_LIGHT_HALO_ENABLED = true
+    const val DEFAULT_LOW_LIGHT_HALO_WIDTH_DP = 24
+    const val LOW_LIGHT_FILL_HIGH_BRIGHTNESS_WARNING_THRESHOLD = 65
     const val DEFAULT_RECHECK_INTERVAL_MS = 600
     const val DEFAULT_BACKOFF_MAX_MS = 1000
     const val DEFAULT_HIDE_GRACE_MS = 1200
@@ -162,6 +186,8 @@ object AntiPeepConfig {
     val HIDE_GRACE_RANGE = 500..3000
     val INITIAL_TIMEOUT_RANGE = 1000..5000
     val LOCKSCREEN_AUTH_TIMEOUT_RANGE = 3_000..15_000
+    val LOW_LIGHT_FILL_BRIGHTNESS_RANGE = 20..100
+    val LOW_LIGHT_HALO_WIDTH_DP_RANGE = 10..50
 
     fun encodePackageListCsv(packages: Collection<String>): String {
         return packages
@@ -207,6 +233,20 @@ object AntiPeepConfig {
             DEFAULT_LOCKSCREEN_AUTH_TIMEOUT_MS,
             LOCKSCREEN_AUTH_TIMEOUT_RANGE,
         )
+        val lowLightFillMaxBrightness = safeInt(
+            KEY_LOW_LIGHT_FILL_MAX_BRIGHTNESS,
+            DEFAULT_LOW_LIGHT_FILL_MAX_BRIGHTNESS,
+            LOW_LIGHT_FILL_BRIGHTNESS_RANGE,
+        )
+        val lowLightHaloEnabled = safeBool(
+            KEY_LOW_LIGHT_HALO_ENABLED,
+            DEFAULT_LOW_LIGHT_HALO_ENABLED,
+        )
+        val lowLightHaloWidthDp = safeInt(
+            KEY_LOW_LIGHT_HALO_WIDTH_DP,
+            DEFAULT_LOW_LIGHT_HALO_WIDTH_DP,
+            LOW_LIGHT_HALO_WIDTH_DP_RANGE,
+        )
 
         val filteredPackages = runCatching {
             parsePackageListCsv(prefs.getString(KEY_FILTERED_PACKAGES_CSV, ""))
@@ -222,6 +262,12 @@ object AntiPeepConfig {
             ),
             lockscreenRevealOtp = safeBool(KEY_LOCKSCREEN_REVEAL_OTP, DEFAULT_LOCKSCREEN_REVEAL_OTP),
             lockscreenAuthTimeoutMs = lockscreenAuthTimeout,
+            lowLightFillMode = LowLightFillMode.fromWire(
+                safeString(KEY_LOW_LIGHT_FILL_MODE, LowLightFillMode.LOCKSCREEN_ONLY.wireValue)
+            ),
+            lowLightFillMaxBrightness = lowLightFillMaxBrightness,
+            lowLightHaloEnabled = lowLightHaloEnabled,
+            lowLightHaloWidthDp = lowLightHaloWidthDp,
             recheckIntervalMs = recheck,
             backoffMaxMs = backoffMax,
             hideGraceMs = hideGrace,
@@ -253,6 +299,14 @@ object AntiPeepConfig {
             LOCKSCREEN_AUTH_TIMEOUT_RANGE.first,
             LOCKSCREEN_AUTH_TIMEOUT_RANGE.last,
         )
+        val lowLightFillMaxBrightness = snapshot.lowLightFillMaxBrightness.coerceIn(
+            LOW_LIGHT_FILL_BRIGHTNESS_RANGE.first,
+            LOW_LIGHT_FILL_BRIGHTNESS_RANGE.last,
+        )
+        val lowLightHaloWidthDp = snapshot.lowLightHaloWidthDp.coerceIn(
+            LOW_LIGHT_HALO_WIDTH_DP_RANGE.first,
+            LOW_LIGHT_HALO_WIDTH_DP_RANGE.last,
+        )
         return editor
             .putBoolean(KEY_MASTER_ENABLED, snapshot.masterEnabled)
             .putBoolean(KEY_HEADS_UP_ENABLED, snapshot.headsUpEnabled)
@@ -261,6 +315,10 @@ object AntiPeepConfig {
             .putString(KEY_LOCKSCREEN_REVEAL_MODE, snapshot.lockscreenRevealMode.wireValue)
             .putBoolean(KEY_LOCKSCREEN_REVEAL_OTP, snapshot.lockscreenRevealOtp)
             .putInt(KEY_LOCKSCREEN_AUTH_TIMEOUT_MS, lockscreenAuthTimeout)
+            .putString(KEY_LOW_LIGHT_FILL_MODE, snapshot.lowLightFillMode.wireValue)
+            .putInt(KEY_LOW_LIGHT_FILL_MAX_BRIGHTNESS, lowLightFillMaxBrightness)
+            .putBoolean(KEY_LOW_LIGHT_HALO_ENABLED, snapshot.lowLightHaloEnabled)
+            .putInt(KEY_LOW_LIGHT_HALO_WIDTH_DP, lowLightHaloWidthDp)
             .putInt(KEY_RECHECK_INTERVAL_MS, recheck)
             .putInt(KEY_BACKOFF_MAX_MS, backoffMax)
             .putInt(KEY_HIDE_GRACE_MS, hideGrace)

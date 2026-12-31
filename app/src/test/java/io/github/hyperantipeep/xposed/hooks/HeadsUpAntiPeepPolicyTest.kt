@@ -152,4 +152,53 @@ class HeadsUpAntiPeepPolicyTest {
         assertTrue(FeatureFlagHooks.syncBooleanField(mutableField, false))
         assertFalse(FakeMiuiConfigs.MUTABLE_FLAG)
     }
+
+    @Test
+    fun pendingBindGuardPreventsPrematureTeardownAndStaleUnbindAcrossTtlWindow() {
+        // Defer teardown whenever either visible banners OR in-flight async binds remain
+        assertFalse(HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeEntryCount = 0, activePendingBindCount = 0))
+        assertTrue(HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeEntryCount = 1, activePendingBindCount = 0))
+        assertTrue(HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeEntryCount = 0, activePendingBindCount = 1))
+        assertTrue(HeadsUpAntiPeepPolicy.shouldDeferTeardown(activeEntryCount = 1, activePendingBindCount = 2))
+
+        val key = "0|com.tencent.mobileqq|517|null|10270"
+        val startMs = 50_000L
+        // Active bind within TTL suppresses stale unbindHeadsUpView from previous banner dismissal
+        assertTrue(
+            HeadsUpAntiPeepPolicy.shouldSuppressStaleUnbind(
+                entryKey = key,
+                pendingBindStartedAtMs = startMs,
+                nowMs = startMs + 120L,
+            )
+        )
+        assertTrue(
+            HeadsUpAntiPeepPolicy.shouldSuppressStaleUnbind(
+                entryKey = key,
+                pendingBindStartedAtMs = startMs,
+                nowMs = startMs + HeadsUpAntiPeepPolicy.PENDING_BIND_TTL_MS,
+            )
+        )
+        // Expired or missing pending bind allows normal unbindHeadsUpView cleanup
+        assertFalse(
+            HeadsUpAntiPeepPolicy.shouldSuppressStaleUnbind(
+                entryKey = key,
+                pendingBindStartedAtMs = startMs,
+                nowMs = startMs + HeadsUpAntiPeepPolicy.PENDING_BIND_TTL_MS + 1L,
+            )
+        )
+        assertFalse(
+            HeadsUpAntiPeepPolicy.shouldSuppressStaleUnbind(
+                entryKey = key,
+                pendingBindStartedAtMs = null,
+                nowMs = startMs + 100L,
+            )
+        )
+        assertFalse(
+            HeadsUpAntiPeepPolicy.shouldSuppressStaleUnbind(
+                entryKey = "",
+                pendingBindStartedAtMs = startMs,
+                nowMs = startMs + 100L,
+            )
+        )
+    }
 }

@@ -1,30 +1,21 @@
 package io.github.hyperantipeep.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,67 +25,134 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.hyperantipeep.ui.theme.LocalIsDarkUi
+import io.github.hyperantipeep.ui.theme.LocalUiAppearance
+import top.yukonga.miuix.kmp.basic.BasicComponent
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.Scaffold
+import top.yukonga.miuix.kmp.basic.ScrollBehavior
+import top.yukonga.miuix.kmp.basic.Slider
+import top.yukonga.miuix.kmp.basic.SliderDefaults
+import top.yukonga.miuix.kmp.basic.Surface
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassTopAppBar
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.roundToInt
 
+enum class StatusTone {
+    POSITIVE,
+    WARNING,
+    ERROR,
+    ACCENT,
+    NEUTRAL,
+}
+
 @Composable
-fun SectionHeader(
+fun resolveToneColors(tone: StatusTone): Pair<Color, Color> {
+    val isDark = LocalIsDarkUi.current
+    val cs = MiuixTheme.colorScheme
+    return when (tone) {
+        StatusTone.POSITIVE -> if (isDark) {
+            Color(0xFF123522) to Color(0xFF6FE89A)
+        } else {
+            Color(0xFFDDF6E6) to Color(0xFF0E7C3E)
+        }
+
+        StatusTone.WARNING -> if (isDark) {
+            Color(0xFF3A280B) to Color(0xFFFFC566)
+        } else {
+            Color(0xFFFFF0D6) to Color(0xFFA86400)
+        }
+
+        StatusTone.ERROR -> if (isDark) {
+            Color(0xFF3B1211) to Color(0xFFFF8E88)
+        } else {
+            Color(0xFFFFE4E2) to Color(0xFFC72520)
+        }
+
+        StatusTone.ACCENT -> cs.primary.copy(alpha = if (isDark) 0.22f else 0.14f) to cs.primary
+
+        StatusTone.NEUTRAL -> cs.surfaceContainerHighest to cs.onSurfaceVariantSummary
+    }
+}
+
+@Composable
+fun MiuixPageScaffold(
     title: String,
-    modifier: Modifier = Modifier,
-    subtitle: String? = null,
+    subtitle: String = "",
+    actions: @Composable RowScope.() -> Unit = {},
+    content: @Composable (innerPadding: PaddingValues, scrollBehavior: ScrollBehavior) -> Unit,
 ) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary,
-        )
-        if (!subtitle.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+    val appearance = LocalUiAppearance.current
+    val scrollBehavior = MiuixScrollBehavior()
+    val useTopGlass = appearance.enableTopBarBlur && isRuntimeShaderSupported()
+    val topBarBackdrop = if (useTopGlass) {
+        rememberLayerBackdrop(backgroundColor = MiuixTheme.colorScheme.surface)
+    } else {
+        null
+    }
+
+    Scaffold(
+        containerColor = Color.Transparent,
+        topBar = {
+            if (useTopGlass) {
+                GlassTopAppBar(
+                    title = title,
+                    subtitle = subtitle,
+                    progressiveBlur = true,
+                    backdrop = topBarBackdrop,
+                    actions = actions,
+                    scrollBehavior = scrollBehavior,
+                )
+            } else {
+                TopAppBar(
+                    title = title,
+                    subtitle = subtitle,
+                    actions = actions,
+                    scrollBehavior = scrollBehavior,
+                )
+            }
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (topBarBackdrop != null) Modifier.layerBackdrop(topBarBackdrop) else Modifier),
+        ) {
+            content(innerPadding, scrollBehavior)
         }
     }
 }
 
 @Composable
-fun SettingsCard(
+fun StatusPill(
+    text: String,
+    tone: StatusTone,
     modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerLow,
-    content: @Composable ColumnScope.() -> Unit,
+    minWidthReferenceText: String? = null,
+    tabularNumbers: Boolean = false,
 ) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 6.dp),
-            content = content,
-        )
-    }
-}
-
-@Composable
-fun CardDivider() {
-    HorizontalDivider(
-        modifier = Modifier.padding(horizontal = 18.dp),
-        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+    val (bg, fg) = resolveToneColors(tone)
+    StatusPill(
+        text = text,
+        containerColor = bg,
+        contentColor = fg,
+        modifier = modifier,
+        minWidthReferenceText = minWidthReferenceText,
+        tabularNumbers = tabularNumbers,
     )
 }
 
@@ -104,267 +162,226 @@ fun StatusPill(
     containerColor: Color,
     contentColor: Color,
     modifier: Modifier = Modifier,
+    minWidthReferenceText: String? = null,
+    tabularNumbers: Boolean = false,
 ) {
+    val pillTextStyle = if (tabularNumbers) {
+        MiuixTheme.textStyles.footnote1.copy(fontFeatureSettings = "tnum")
+    } else {
+        MiuixTheme.textStyles.footnote1
+    }
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(999.dp),
         color = containerColor,
         contentColor = contentColor,
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.Medium,
+        Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-        )
-    }
-}
-
-@Composable
-fun SwitchPreferenceRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    icon: ImageVector? = null,
-    enabled: Boolean = true,
-) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
-            .padding(horizontal = 18.dp, vertical = 14.dp)
-            .alpha(if (enabled) 1f else 0.48f),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (checked && enabled) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(22.dp),
-            )
-            Spacer(modifier = Modifier.width(14.dp))
-        }
-        Column(modifier = Modifier.weight(1f)) {
+        ) {
+            if (minWidthReferenceText != null) {
+                Text(
+                    text = minWidthReferenceText,
+                    style = pillTextStyle,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.Transparent,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .alpha(0f)
+                        .clearAndSetSemantics {},
+                )
+            }
             Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
+                text = text,
+                style = pillTextStyle,
                 fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
             )
         }
-        Spacer(modifier = Modifier.width(12.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            enabled = enabled,
-        )
     }
 }
 
 @Composable
-fun ActionPreferenceRow(
-    title: String,
-    subtitle: String,
-    onClick: () -> Unit,
+fun MiuixDivider(
     modifier: Modifier = Modifier,
-    icon: ImageVector? = null,
-    trailing: (@Composable () -> Unit)? = null,
-    enabled: Boolean = true,
+    horizontalPadding: Dp = 16.dp,
 ) {
-    Row(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 18.dp, vertical = 14.dp)
-            .alpha(if (enabled) 1f else 0.48f),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(22.dp),
-            )
-            Spacer(modifier = Modifier.width(14.dp))
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (trailing != null) {
-            Spacer(modifier = Modifier.width(10.dp))
-            trailing()
-        }
-    }
+            .padding(horizontal = horizontalPadding)
+            .height(0.6.dp)
+            .background(MiuixTheme.colorScheme.dividerLine),
+    )
 }
 
-data class SegmentedOption<T>(
-    val value: T,
-    val label: String,
-    val description: String,
-)
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun <T> SegmentedChoiceSection(
-    title: String,
-    options: List<SegmentedOption<T>>,
-    selected: T,
-    onSelected: (T) -> Unit,
+fun MiuixNoticeBanner(
+    icon: ImageVector,
+    text: String,
+    tone: StatusTone,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
-    val activeOption = options.firstOrNull { it.value == selected } ?: options.first()
-    Column(
+    val (bg, fg) = resolveToneColors(tone)
+    Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 12.dp)
-            .alpha(if (enabled) 1f else 0.48f),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = bg,
+        contentColor = fg,
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface,
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            options.forEachIndexed { index, option ->
-                SegmentedButton(
-                    selected = option.value == selected,
-                    onClick = { if (enabled) onSelected(option.value) },
-                    enabled = enabled,
-                    shape = SegmentedButtonDefaults.itemShape(
-                        index = index,
-                        count = options.size,
-                    ),
-                    icon = {},
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.Top) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = text,
+                    style = MiuixTheme.textStyles.footnote1.copy(lineHeight = 18.sp),
+                    color = fg,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            if (actionLabel != null && onAction != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
                 ) {
-                    Text(
-                        text = option.label,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.labelMedium,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(fg.copy(alpha = 0.14f))
+                            .clickable(onClick = onAction)
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = actionLabel,
+                            style = MiuixTheme.textStyles.footnote1,
+                            fontWeight = FontWeight.SemiBold,
+                            color = fg,
+                        )
+                    }
                 }
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            text = activeOption.description,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
 @Composable
-fun SliderPreferenceRow(
+fun MiuixSliderPreferenceRow(
     title: String,
-    subtitle: String,
+    summary: String,
     value: Int,
     valueRange: IntRange,
     stepSize: Int,
     unit: String,
+    enabled: Boolean,
+    showStepTicks: Boolean = true,
+    pillToneForValue: (Int) -> StatusTone = { StatusTone.ACCENT },
+    onValuePreview: ((Int) -> Unit)? = null,
     onValueCommitted: (Int) -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
 ) {
-    var sliderPos by remember(value) { mutableFloatStateOf(value.toFloat()) }
+    var sliderValue by remember(value) { mutableFloatStateOf(value.toFloat()) }
     LaunchedEffect(value) {
-        sliderPos = value.toFloat()
+        sliderValue = value.toFloat()
+        onValuePreview?.invoke(value)
     }
 
-    val snappedValue = remember(sliderPos, valueRange, stepSize) {
-        val raw = sliderPos.roundToInt().coerceIn(valueRange.first, valueRange.last)
-        val offset = ((raw - valueRange.first) + stepSize / 2) / stepSize * stepSize
-        (valueRange.first + offset).coerceIn(valueRange.first, valueRange.last)
-    }
-    val stepCount = remember(valueRange, stepSize) {
-        val span = (valueRange.last - valueRange.first).coerceAtLeast(stepSize)
-        (span / stepSize - 1).coerceAtLeast(0)
+    val snappedInt = remember(sliderValue, stepSize, valueRange) {
+        val raw = ((sliderValue / stepSize).roundToInt() * stepSize)
+        raw.coerceIn(valueRange.first, valueRange.last)
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 12.dp)
-            .alpha(if (enabled) 1f else 0.48f),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
+    val stepCount = remember(valueRange, stepSize, showStepTicks) {
+        if (!showStepTicks) {
+            0
+        } else {
+            val span = valueRange.last - valueRange.first
+            ((span / stepSize) - 1).coerceAtLeast(0)
+        }
+    }
+
+    val widestValueLabel = remember(valueRange, unit) {
+        val maxDigits = maxOf(
+            valueRange.first.toString().length,
+            valueRange.last.toString().length,
+        )
+        "${"8".repeat(maxDigits)} $unit"
+    }
+
+    BasicComponent(
+        title = title,
+        summary = summary,
+        enabled = enabled,
+        modifier = Modifier.alpha(if (enabled) 1f else 0.55f),
+        endActions = {
             StatusPill(
-                text = "$snappedValue $unit",
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                text = "$snappedInt $unit",
+                tone = pillToneForValue(snappedInt),
+                minWidthReferenceText = widestValueLabel,
+                tabularNumbers = true,
             )
-        }
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = subtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-        Slider(
-            value = sliderPos.coerceIn(valueRange.first.toFloat(), valueRange.last.toFloat()),
-            onValueChange = { sliderPos = it },
-            onValueChangeFinished = {
-                if (enabled) {
-                    onValueCommitted(snappedValue)
+        },
+        bottomAction = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Slider(
+                    value = sliderValue.coerceIn(valueRange.first.toFloat(), valueRange.last.toFloat()),
+                    onValueChange = { next ->
+                        sliderValue = next
+                        val previewVal = ((next / stepSize).roundToInt() * stepSize)
+                            .coerceIn(valueRange.first, valueRange.last)
+                        onValuePreview?.invoke(previewVal)
+                    },
+                    onValueChangeFinished = {
+                        val finalVal = ((sliderValue / stepSize).roundToInt() * stepSize)
+                            .coerceIn(valueRange.first, valueRange.last)
+                        sliderValue = finalVal.toFloat()
+                        onValuePreview?.invoke(finalVal)
+                        if (finalVal != value) {
+                            onValueCommitted(finalVal)
+                        }
+                    },
+                    enabled = enabled,
+                    valueRange = valueRange.first.toFloat()..valueRange.last.toFloat(),
+                    steps = stepCount,
+                    hapticEffect = SliderDefaults.SliderHapticEffect.Step,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "${valueRange.first} $unit",
+                        style = MiuixTheme.textStyles.footnote2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = "${valueRange.last} $unit",
+                        style = MiuixTheme.textStyles.footnote2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
-            },
-            valueRange = valueRange.first.toFloat()..valueRange.last.toFloat(),
-            steps = stepCount,
-            enabled = enabled,
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = "${valueRange.first} $unit",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                text = "${valueRange.last} $unit",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
+            }
+        },
+    )
 }
